@@ -86,7 +86,7 @@ select option{background:#2a2a2a;color:#fff;font-family:'EB Garamond',serif}
 #pitch-graph{display:block;margin:8pt auto;width:100%;max-width:660px;height:120px;background:rgba(255,255,255,0.04);border:1px solid #555;border-radius:6px}
 </style>
 
-<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=7"></script>
+<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
 </head>
 <body>
 <div class="site-head"><img class="site-logo" src="/images/Favicon.webp" alt="MSC" style="width:100px;height:100px;display:block;margin:0 auto 8pt;border-radius:50%"><h1>Erik's Tonalizer</h1><h2><em>Hear With Your Eyes</em>:<span class="sub-break"> </span>A Music Decoding Tool</h2></div>
@@ -527,6 +527,22 @@ async function loadAudioFromBlob(file){
   player._blobUrl = URL.createObjectURL(file);
   player.src = player._blobUrl;
   player.style.display = 'block';
+  if (window.EM && EM.media) {
+    EM.media.bind(player, {
+      getMeta: function(){
+        return {
+          title: (uploadedAudioFile && uploadedAudioFile.name) ? uploadedAudioFile.name.replace(/\.[^.]+$/, '') : 'Audio Track',
+          artist: 'Erik Moyer',
+          album: "Erik's Tonalizer",
+          artwork: '/images/Icon512.webp'
+        };
+      },
+      onSkip: function(s){
+        if (player.src) player.currentTime = Math.max(0, Math.min(player.duration || 0, (player.currentTime || 0) + s));
+      }
+    });
+    EM.media.refresh(player);
+  }
   document.getElementById('analyze-audio-btn').disabled = true;
   document.getElementById('status').textContent = 'Status: Decoding audio...';
   // Close the AudioContext in finally so a decode failure doesn't leave

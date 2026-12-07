@@ -44,7 +44,7 @@ button:disabled{background:#555;color:#888;cursor:default}
 @media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}}
 </style>
 
-<link rel="stylesheet" href="/resources/css/site.css?v=8"><script src="/resources/js/site.js?v=8"></script>
+<link rel="stylesheet" href="/resources/css/site.css?v=8"><script src="/resources/js/site.js?v=9"></script>
 </head>
 <body>
 <div class="site-head"><img class="site-logo" src="/images/TextToSpeecherLogo.webp" alt="TTS" style="width:100px;height:100px;display:block;margin:0 auto 8pt;border-radius:50%"><h1>Erik's Rhetoricizer</h1><h2><em>Read With Your Ears</em>:<span class="sub-break"> </span>A Text-to-Speech Tool</h2></div>
@@ -304,25 +304,44 @@ async function generate(){
   downloadUrl = 'local:' + key; downloadName = '';
   jobId = 'run';
 
-  var blobs = [], completedChunks = 0, partChunkTotals = {};
+  var blobs = [], totalChars = 0, savedChars = 0;
+  for (var k = 0; k < parts.length; k++) {
+    totalChars += parts[k].length;
+    if (saved[k]) savedChars += parts[k].length;
+  }
+  totalChars = Math.max(1, totalChars);
+  var remainingWorkChars = Math.max(1, totalChars - savedChars);
+  var genStartMs = Date.now();
+  var progState = { maxPct: 0 };
+  var fallbackTotalSec = Math.max(20, remainingWorkChars * 0.045);
+  var doneChars = 0, newCharsDone = 0;
+
+  function updateGenProgress(extraChars) {
+    var curDone = doneChars + (extraChars || 0);
+    var curNew = newCharsDone + (extraChars || 0);
+    var overallFrac = curDone / totalChars;
+    var rateFrac = curNew / remainingWorkChars;
+    if (window.EM && EM.formatProgress) {
+      setStatus(EM.formatProgress('Status: Generating', overallFrac, genStartMs, fallbackTotalSec, progState, rateFrac));
+    } else {
+      var pct = Math.min(90, Math.round(overallFrac * 10) * 10);
+      setStatus('Status: Generating, ' + pct + '% Complete, 1 Minute Left');
+    }
+  }
+
   for (var i = 0; i < parts.length; i++) {
     if (token !== runToken) return;
     var blob = saved[i] || null;
     if (!blob) {
+      updateGenProgress(0);
       var lastErr = null;
       for (var attempt = 0; attempt < 2 && !blob; attempt++) {
         try {
           blob = await runPart(parts[i], voice, sourceName, token, (function(idx){ return function(s){
-            var pProg = (s && s.progress) || 1;
-            var pTot = (s && s.total) || 1;
-            partChunkTotals[idx] = pTot;
-            var curChunk = completedChunks + pProg;
-            var estRemaining = 0;
-            for (var j = idx + 1; j < parts.length; j++) {
-              estRemaining += Math.max(1, Math.round(pTot * (parts[j].length / Math.max(1, parts[idx].length))));
-            }
-            var totChunk = Math.max(curChunk, completedChunks + pTot + estRemaining);
-            setStatus('Status: Generating, chunk ' + curChunk + '/' + totChunk);
+            var pProg = Math.max(0, (s && typeof s.progress === 'number') ? s.progress : 0);
+            var pTot = Math.max(1, (s && typeof s.total === 'number') ? s.total : 1);
+            var partFrac = Math.min(1, pProg / pTot);
+            updateGenProgress(parts[idx].length * partFrac);
           }; })(i));
         } catch (e) { if (token !== runToken) return; lastErr = e; blob = null; }
       }
@@ -332,8 +351,10 @@ async function generate(){
         jobId = null; genBtn.disabled = false; return;
       }
       try { await rPut('parts', {id: key + ':' + i, key: key, i: i, blob: blob}); } catch (e) {}
+      newCharsDone += parts[i].length;
     }
-    completedChunks += (partChunkTotals[i] || 1);
+    doneChars += parts[i].length;
+    if (i < parts.length - 1) updateGenProgress(0);
     blobs[i] = blob;
     var url = URL.createObjectURL(blob);
     chunkUrls.push(url); chunksLoaded++;
@@ -453,8 +474,16 @@ async function pollProgress(jid, errCount){
     }
 
     if(d.status==='generating'){
-      var pct = d.total>0 ? Math.round(d.progress/d.total*100) : 0;
-      document.getElementById('status').textContent = 'Status: Generating, chunk '+d.progress+'/'+d.total+' ('+pct+'%)';
+      if (!pollProgress._start || pollProgress._jid !== jid) {
+        pollProgress._start = Date.now();
+        pollProgress._jid = jid;
+        pollProgress._state = { maxPct: 0 };
+      }
+      var frac = d.total > 0 ? Math.max(0, Math.min(1, (d.progress || 0) / d.total)) : 0;
+      var msg = (window.EM && EM.formatProgress)
+        ? EM.formatProgress('Status: Generating', frac, pollProgress._start, Math.max(20, (d.total || 1) * 3), pollProgress._state)
+        : ('Status: Generating, ' + Math.min(90, Math.round(frac * 10) * 10) + '% Complete, 1 Minute Left');
+      document.getElementById('status').textContent = msg;
       setTimeout(function(){pollProgress(jid, 0);}, 2000);
     } else if(d.status==='done'){
       downloadName = d.filename;
@@ -494,6 +523,33 @@ function disablePlayer(){
     document.getElementById(id).disabled = true;
   });
 }
+
+audio.addEventListener('play', function(){
+  document.getElementById('play-icon').style.display = 'none';
+  document.getElementById('pause-icon').style.display = '';
+});
+audio.addEventListener('pause', function(){
+  document.getElementById('play-icon').style.display = '';
+  document.getElementById('pause-icon').style.display = 'none';
+});
+if (window.EM && EM.media) {
+  EM.media.bind(audio, {
+    getMeta: function(){
+      var raw = (uploadedFilename || document.getElementById('text-input').value.trim().substring(0, 40) || "Erik's Rhetoricizer").replace(/\.[^.]+$/, '');
+      var voiceSel = document.getElementById('voice-select');
+      return {
+        title: raw || "Erik's Rhetoricizer",
+        artist: (voiceSel && voiceSel.value) || 'Erik Moyer',
+        album: "Erik's Rhetoricizer",
+        artwork: '/images/TextToSpeecherLogo.webp'
+      };
+    },
+    onPlay: function(){ if (audio.paused) togglePlay(); },
+    onPause: function(){ if (!audio.paused) togglePlay(); },
+    onSkip: function(s){ skip(s); }
+  });
+}
+
 function togglePlay(){
   if(audio.paused){
     audio.play();

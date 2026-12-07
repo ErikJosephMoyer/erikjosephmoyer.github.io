@@ -50,7 +50,7 @@ button:disabled{background:#555;color:#888;cursor:default}
 @media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}}
 </style>
 
-<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=7"></script>
+<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
 </head>
 <body>
 
@@ -359,6 +359,21 @@ function replayAudio(){
     return;
   }
   replayEl = new Audio(audioUrl);
+  if (window.EM && EM.media) {
+    EM.media.bind(replayEl, {
+      getMeta: function(){
+        return {
+          title: (audioFileName || 'Recorded Audio').replace(/\.[^.]+$/, ''),
+          artist: 'Erik Moyer',
+          album: "Erik's Textualizer",
+          artwork: '/images/SpeechToTexterLogo.webp'
+        };
+      },
+      onPlay: function(){ replayEl.play(); document.getElementById('replay-btn').textContent = 'Stop Replay'; },
+      onPause: function(){ replayEl.pause(); document.getElementById('replay-btn').textContent = 'Replay Audio'; },
+      onSkip: function(s){ replayEl.currentTime = Math.max(0, Math.min(replayEl.duration || 0, (replayEl.currentTime || 0) + s)); }
+    });
+  }
   replayEl.play();
   document.getElementById('replay-btn').textContent = 'Stop Replay';
   replayEl.onended = () => { document.getElementById('replay-btn').textContent = 'Replay Audio'; };

@@ -314,6 +314,248 @@
       deferred = null;
     });
   }
+
+  /* ================= 4. SHARED MEDIA SESSION (3-BUTTON LOCKSCREEN / ANDROID / MAC / AIRPODS) ================= */
+  /* Every audio player on the site registers through EM.media so:
+     - Android PWA notification tray / media controls show ONLY 3 buttons: Skip Back, Play/Pause, Skip Forward.
+       (We register play, pause, previoustrack, nexttrack + seekto scrubber, and explicitly null seekbackward,
+       seekforward, and stop so Android never renders 5 buttons or extra controls.)
+     - MacBook media keys (F7/F8/F9) and AirPods double/triple squeeze send previoustrack/nexttrack (AVRCP),
+       so mapping previoustrack -> -10s and nexttrack -> +10s makes global hardware skipping work everywhere.
+     - Inside embedded iframes (like /app/ PWA), handlers and metadata are mirrored onto both the iframe and
+       window.top.navigator.mediaSession so Android Chrome always displays and routes them reliably. */
+  function getTopWin() {
+    try { if (W.top && W.top !== W && W.top.navigator) return W.top; } catch (e) {}
+    return W;
+  }
+  function getSessions() {
+    var list = [];
+    try { if (navigator && 'mediaSession' in navigator && navigator.mediaSession) list.push(navigator.mediaSession); } catch (e) {}
+    try {
+      var tw = getTopWin();
+      if (tw !== W && tw.navigator && 'mediaSession' in tw.navigator && tw.navigator.mediaSession && list.indexOf(tw.navigator.mediaSession) < 0) {
+        list.push(tw.navigator.mediaSession);
+      }
+    } catch (e) {}
+    return list;
+  }
+  function absUrl(u) {
+    if (!u) return '';
+    if (/^(blob:|data:|https?:)/i.test(u)) return u;
+    try { return new URL(u, location.href).href; } catch (e) { return u; }
+  }
+  function safeSetHandler(ms, action, fn) {
+    try { ms.setActionHandler(action, fn); } catch (e) {}
+  }
+  function getActiveReg() {
+    try { return getTopWin().__emActiveMedia || null; } catch (e) { return W.__emActiveMedia || null; }
+  }
+  function setActiveReg(reg) {
+    try { getTopWin().__emActiveMedia = reg; } catch (e) { W.__emActiveMedia = reg; }
+  }
+
+  function applyMediaMetadata(reg) {
+    var sessions = getSessions();
+    if (!sessions.length || typeof W.MediaMetadata !== 'function') return;
+    var meta = (typeof reg.getMeta === 'function' ? reg.getMeta() : reg.meta) || {};
+    var artSrc = absUrl(meta.artwork || '/images/Icon512.webp');
+    var artwork = [];
+    if (artSrc) {
+      var item = { src: artSrc, sizes: '512x512' };
+      if (/\.webp(\?|$)/i.test(artSrc)) item.type = 'image/webp';
+      else if (/\.png(\?|$)/i.test(artSrc)) item.type = 'image/png';
+      else if (/\.jpe?g(\?|$)/i.test(artSrc)) item.type = 'image/jpeg';
+      artwork.push(item);
+    }
+    var init = {
+      title: String(meta.title || 'Audio'),
+      artist: String(meta.artist || 'Erik Moyer'),
+      album: String(meta.album || "Erik's Bibliotech"),
+      artwork: artwork
+    };
+    sessions.forEach(function (ms) {
+      try {
+        var Ctor = (ms === (getTopWin().navigator && getTopWin().navigator.mediaSession) && getTopWin().MediaMetadata) ? getTopWin().MediaMetadata : W.MediaMetadata;
+        ms.metadata = new Ctor(init);
+      } catch (e) {}
+    });
+  }
+
+  function applyPositionState(reg) {
+    var sessions = getSessions();
+    if (!sessions.length) return;
+    var a = reg.audio;
+    if (!a) return;
+    var st = (typeof reg.getPositionState === 'function') ? reg.getPositionState() : null;
+    var dur = st ? st.duration : a.duration;
+    var pos = st ? st.position : a.currentTime;
+    var rate = st ? st.playbackRate : (a.playbackRate || 1);
+    if (!dur || !isFinite(dur) || dur <= 0) return;
+    if (!isFinite(pos) || pos < 0) pos = 0;
+    if (pos > dur) pos = dur;
+    if (!isFinite(rate) || rate <= 0) rate = 1;
+    sessions.forEach(function (ms) {
+      if (ms.setPositionState) {
+        try { ms.setPositionState({ duration: dur, playbackRate: rate, position: pos }); } catch (e) {}
+      }
+    });
+  }
+
+  function applyPlaybackState(state) {
+    getSessions().forEach(function (ms) {
+      try { ms.playbackState = state; } catch (e) {}
+    });
+  }
+
+  function activateMedia(reg) {
+    if (!reg || !reg.audio) return;
+    setActiveReg(reg);
+    applyMediaMetadata(reg);
+    var sessions = getSessions();
+    var onPlay = function () {
+      if (typeof reg.onPlay === 'function') reg.onPlay();
+      else { try { reg.audio.play(); } catch (e) {} }
+      applyPlaybackState('playing');
+      applyPositionState(reg);
+    };
+    var onPause = function () {
+      if (typeof reg.onPause === 'function') reg.onPause();
+      else { try { reg.audio.pause(); } catch (e) {} }
+      applyPlaybackState('paused');
+      applyPositionState(reg);
+    };
+    var onSkip = function (delta) {
+      if (typeof reg.onSkip === 'function') reg.onSkip(delta);
+      else if (reg.audio && reg.audio.src) {
+        var d = reg.audio.duration;
+        var next = (reg.audio.currentTime || 0) + delta;
+        reg.audio.currentTime = (d && isFinite(d)) ? Math.max(0, Math.min(d, next)) : Math.max(0, next);
+      }
+      applyMediaMetadata(reg);
+      applyPositionState(reg);
+    };
+    var onSeekTo = function (details) {
+      if (!details || typeof details.seekTime !== 'number' || !isFinite(details.seekTime)) return;
+      if (typeof reg.onSeekTo === 'function') reg.onSeekTo(details);
+      else if (reg.audio && reg.audio.src) {
+        var d = reg.audio.duration;
+        reg.audio.currentTime = (d && isFinite(d)) ? Math.max(0, Math.min(d, details.seekTime)) : Math.max(0, details.seekTime);
+      }
+      applyMediaMetadata(reg);
+      applyPositionState(reg);
+    };
+    sessions.forEach(function (ms) {
+      safeSetHandler(ms, 'play', onPlay);
+      safeSetHandler(ms, 'pause', onPause);
+      safeSetHandler(ms, 'previoustrack', function () { onSkip(-10); });
+      safeSetHandler(ms, 'nexttrack', function () { onSkip(10); });
+      safeSetHandler(ms, 'seekto', onSeekTo);
+      /* Explicitly clear seekbackward/seekforward/stop so Android only shows 3 buttons */
+      safeSetHandler(ms, 'seekbackward', null);
+      safeSetHandler(ms, 'seekforward', null);
+      safeSetHandler(ms, 'stop', null);
+      safeSetHandler(ms, 'skipad', null);
+    });
+    applyPlaybackState(reg.audio.paused ? 'paused' : 'playing');
+    applyPositionState(reg);
+  }
+
+  function bindMedia(audioEl, opts) {
+    if (!audioEl) return null;
+    if (audioEl._emMediaReg) {
+      Object.assign(audioEl._emMediaReg, opts || {});
+      if (getActiveReg() === audioEl._emMediaReg) {
+        applyMediaMetadata(audioEl._emMediaReg);
+        applyPositionState(audioEl._emMediaReg);
+      }
+      return audioEl._emMediaReg;
+    }
+    var reg = Object.assign({ audio: audioEl, lastPosUpdate: 0 }, opts || {});
+    audioEl._emMediaReg = reg;
+
+    audioEl.addEventListener('play', function () { activateMedia(reg); });
+    audioEl.addEventListener('playing', function () {
+      if (getActiveReg() === reg) { applyPlaybackState('playing'); applyPositionState(reg); }
+    });
+    audioEl.addEventListener('pause', function () {
+      if (getActiveReg() === reg) { applyPlaybackState('paused'); applyPositionState(reg); }
+    });
+    audioEl.addEventListener('ended', function () {
+      if (getActiveReg() === reg) { applyPlaybackState('paused'); applyPositionState(reg); }
+    });
+    audioEl.addEventListener('loadedmetadata', function () {
+      if (getActiveReg() === reg) { applyMediaMetadata(reg); applyPositionState(reg); }
+    });
+    audioEl.addEventListener('durationchange', function () {
+      if (getActiveReg() === reg) applyPositionState(reg);
+    });
+    audioEl.addEventListener('ratechange', function () {
+      if (getActiveReg() === reg) applyPositionState(reg);
+    });
+    audioEl.addEventListener('seeked', function () {
+      if (getActiveReg() === reg) { applyMediaMetadata(reg); applyPositionState(reg); }
+    });
+    audioEl.addEventListener('timeupdate', function () {
+      if (getActiveReg() !== reg) return;
+      var now = Date.now();
+      if (now - reg.lastPosUpdate >= 1000) {
+        reg.lastPosUpdate = now;
+        applyPositionState(reg);
+      }
+    });
+    return reg;
+  }
+
+  function refreshMedia(audioEl) {
+    var reg = audioEl && audioEl._emMediaReg;
+    if (!reg) return;
+    if (getActiveReg() === reg || (audioEl && !audioEl.paused)) {
+      activateMedia(reg);
+    }
+  }
+
+  /* Fallback global media key handler for browsers/keyboards that emit MediaRewind / MediaFastForward keydown */
+  W.addEventListener('keydown', function (e) {
+    if (e.defaultPrevented || isTypingTarget(e.target)) return;
+    if (e.key !== 'MediaRewind' && e.key !== 'MediaFastForward') return;
+    var reg = getActiveReg();
+    if (!reg || !reg.audio || !reg.audio.src) return;
+    e.preventDefault();
+    var delta = e.key === 'MediaRewind' ? -10 : 10;
+    if (typeof reg.onSkip === 'function') reg.onSkip(delta);
+    else {
+      var d = reg.audio.duration;
+      var next = (reg.audio.currentTime || 0) + delta;
+      reg.audio.currentTime = (d && isFinite(d)) ? Math.max(0, Math.min(d, next)) : Math.max(0, next);
+    }
+    applyPositionState(reg);
+  });
+
+  /* ================= 5. ROUNDED PROGRESS + ETA FORMATTER ================= */
+  /* Rounds percentage to nearest multiple of 10% (capped at 90% while active, monotonic within a run)
+     and estimated time remaining to nearest minute (minimum 1 Minute Left, never seconds or hours). */
+  function formatProgress(prefix, overallFrac, startMs, fallbackTotalSec, state, rateFrac) {
+    var f = (typeof overallFrac === 'number' && isFinite(overallFrac)) ? Math.max(0, Math.min(1, overallFrac)) : 0;
+    var pct = Math.min(90, Math.max(0, Math.round(f * 10) * 10));
+    if (state) {
+      if (typeof state.maxPct === 'number' && pct < state.maxPct) pct = state.maxPct;
+      state.maxPct = pct;
+    }
+    var rf = (typeof rateFrac === 'number' && isFinite(rateFrac)) ? Math.max(0, Math.min(1, rateFrac)) : f;
+    var elapsedSec = startMs ? Math.max(0, (Date.now() - startMs) / 1000) : 0;
+    var remSec;
+    if (rf > 0.02 && elapsedSec >= 2) {
+      remSec = (elapsedSec / rf) * (1 - rf);
+    } else if (fallbackTotalSec && isFinite(fallbackTotalSec) && fallbackTotalSec > 0) {
+      remSec = Math.max(0, fallbackTotalSec * (1 - rf));
+    } else {
+      remSec = 60;
+    }
+    var mins = Math.max(1, Math.round(remSec / 60));
+    var unit = mins === 1 ? 'Minute' : 'Minutes';
+    return prefix + ', ' + pct + '% Complete, ' + mins + ' ' + unit + ' Left';
+  }
+
   W.EM = W.EM || {};
   W.EM.isInstalled = isInstalled;
   W.EM.canInstall = function () { return !!deferred; };
@@ -324,4 +566,6 @@
   };
   W.EM.enhanceSelects = enhanceAll;
   W.EM.embedded = EMB;
+  W.EM.media = { bind: bindMedia, activate: activateMedia, refresh: refreshMedia, updatePosition: applyPositionState };
+  W.EM.formatProgress = formatProgress;
 })();

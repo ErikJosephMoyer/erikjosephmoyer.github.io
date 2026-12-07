@@ -38,7 +38,7 @@ button:disabled{background:#555;color:#888;cursor:default}
 @media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}}
 </style>
 
-<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=7"></script>
+<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
 </head>
 <body>
 <div class="site-head"><img class="site-logo" src="/images/Favicon.webp" alt="OCR" style="width:100px;height:100px;display:block;margin:0 auto 8pt;border-radius:50%"><h1>Erik's Decipherer</h1><h2><em>See With Your Eyes</em>:<span class="sub-break"> </span>An Optical Character Recognition Tool</h2></div>
@@ -276,13 +276,30 @@ async function runOCR() {
   }
 
   document.getElementById('status').textContent = 'Status: Loading high-accuracy OCR model (one-time, may take a moment)...';
+  var PSMS = ['6', '4'];
+  var totalPasses = Math.max(1, canvases.length * PSMS.length);
+  var completedPasses = 0;
+  var ocrStartMs = 0;
+  var ocrProgState = { maxPct: 0 };
+  var ocrFallbackSec = Math.max(15, totalPasses * 4);
+  function updateOcrProgress(passFrac) {
+    if (!ocrStartMs) ocrStartMs = Date.now();
+    var overall = Math.max(0, Math.min(1, (completedPasses + Math.max(0, Math.min(1, passFrac || 0))) / totalPasses));
+    document.getElementById('progress-fill').style.width = Math.round(overall * 100) + '%';
+    if (window.EM && EM.formatProgress) {
+      document.getElementById('status').textContent = EM.formatProgress('Status: Scanning', overall, ocrStartMs, ocrFallbackSec, ocrProgState);
+    } else {
+      var pct = Math.min(90, Math.round(overall * 10) * 10);
+      document.getElementById('status').textContent = 'Status: Scanning, ' + pct + '% Complete, 1 Minute Left';
+    }
+  }
   var worker;
   try {
     worker = await Tesseract.createWorker('eng', 1, {
       langPath: 'https://tessdata.projectnaptha.com/4.0.0_best',
       logger: function (m) {
         if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-          document.getElementById('progress-fill').style.width = Math.round(m.progress * 100) + '%';
+          updateOcrProgress(m.progress);
         }
       }
     });
@@ -293,7 +310,7 @@ async function runOCR() {
       worker = await Tesseract.createWorker('eng', 1, {
         logger: function (m) {
           if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-            document.getElementById('progress-fill').style.width = Math.round(m.progress * 100) + '%';
+            updateOcrProgress(m.progress);
           }
         }
       });
@@ -308,18 +325,18 @@ async function runOCR() {
   // even on malformed input or a network blip mid-page. Without this, every
   // failed run leaks one Tesseract worker (~15-30MB).
   try {
+    ocrStartMs = Date.now();
     var allResults = [];
     for (var p = 0; p < canvases.length; p++) {
-      document.getElementById('status').textContent = 'Status: Preprocessing page ' + (p + 1) + '/' + canvases.length + '...';
+      updateOcrProgress(0);
       var pre = preprocess(canvases[p]);
 
       var attempts = [];
-      var PSMS = ['6', '4'];
       for (var ps = 0; ps < PSMS.length; ps++) {
-        document.getElementById('status').textContent = 'Status: Recognizing page ' + (p + 1) + '/' + canvases.length + ' (pass ' + (ps + 1) + '/' + PSMS.length + ')...';
-        document.getElementById('progress-fill').style.width = '0%';
+        updateOcrProgress(0);
         await worker.setParameters({ tessedit_pageseg_mode: PSMS[ps], preserve_interword_spaces: '1' });
         var res = await worker.recognize(pre);
+        completedPasses++;
         var words = (res.data && res.data.words) || [];
         var meanConf = 0;
         if (words.length) {

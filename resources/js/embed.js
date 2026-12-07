@@ -163,6 +163,36 @@
         a.currentTime = pct * a.duration;
       });
     }
+
+    a.addEventListener('play', updateIcons);
+    a.addEventListener('pause', updateIcons);
+
+    if (W.EM && W.EM.media) {
+      W.EM.media.bind(a, {
+        getMeta: function () {
+          var sec = it.entry && it.entry.closest && it.entry.closest('.section-content');
+          var h2 = sec && sec.previousElementSibling;
+          var secTitle = h2 ? h2.textContent.replace(/[\u25BE\u25BC]/g, '').trim() : 'Audio';
+          var thumb = it.entry && it.entry.querySelector && it.entry.querySelector('img');
+          return {
+            title: (it.el.textContent || '').trim() || it.el.getAttribute('alt') || 'Audio',
+            artist: 'Erik Moyer',
+            album: secTitle,
+            artwork: (thumb && thumb.getAttribute('src')) || '/images/Icon512.webp'
+          };
+        },
+        onPlay: function () {
+          items.forEach(function (other) {
+            if (other !== it && other.audio && !other.audio.paused) other.audio.pause();
+          });
+          a.play().catch(function () {});
+        },
+        onPause: function () { a.pause(); },
+        onSkip: function (s) {
+          a.currentTime = Math.max(0, Math.min(a.duration || 0, (a.currentTime || 0) + s));
+        }
+      });
+    }
   }
 
   /* ---------- lazily create boxes ---------- */

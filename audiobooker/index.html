@@ -27,7 +27,7 @@ button svg{display:block;width:20px;height:20px;flex-shrink:0;margin:auto} butto
 
 
 </style>
-<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=7"></script>
+<link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
 </head><body>
 <div class="site-head"><img class="site-logo" src="/images/AudiobookerLogo.webp" alt="ABP" style="width:100px;height:100px;display:block;margin:0 auto 8pt;border-radius:50%"><h1>Erik's Jibberjabberer</h1><h2><em>Hear With Your Ears</em>: An Audiobook Player</h2></div>
 <div class="btn-row">
@@ -68,6 +68,58 @@ let boostIdx = 0, boostLevels = [0, 6, 12];
 let hasCover = false, wasPlaying = false, manualUpload = false, pendingRestore = null;
 
 window.hasActiveFile = () => !!(audio && audio.src && chapters.length > 0);
+
+function syncPlayIcons(){
+  document.getElementById('play-icon').style.display = audio.paused ? '' : 'none';
+  document.getElementById('pause-icon').style.display = audio.paused ? 'none' : '';
+}
+audio.addEventListener('play', syncPlayIcons);
+audio.addEventListener('pause', syncPlayIcons);
+
+function getMediaMeta(){
+  const ch = chapters[currentChapter];
+  const bt = (document.getElementById('book-title').textContent || '').trim();
+  const fi = (document.getElementById('file-info').textContent || '').replace(/\s*\([^)]*\)\s*$/, '').replace(/,\s*\d+(?:\.\d+)?MB$/i, '').trim();
+  const bookName = bt || (fi && fi !== 'No file selected' ? fi : "Erik's Jibberjabberer");
+  let chTitle = (ch && ch.title) ? ch.title.trim() : '';
+  if (/^0*\d+$/.test(chTitle)) chTitle = 'Chapter ' + parseInt(chTitle, 10);
+  const coverEl = document.getElementById('cover-img');
+  const artwork = (hasCover && coverEl && coverEl.getAttribute('src')) ? coverEl.src : '/images/AudiobookerLogo.webp';
+  return {
+    title: chTitle || bookName,
+    artist: bookName,
+    album: "Erik's Jibberjabberer",
+    artwork: artwork
+  };
+}
+function syncMediaSession(){
+  if (!window.EM || !EM.media) return;
+  EM.media.bind(audio, {
+    getMeta: getMediaMeta,
+    onPlay: function(){ if (audio.paused) togglePlay(); },
+    onPause: function(){ if (!audio.paused) togglePlay(); },
+    onSkip: function(s){ skip(s); },
+    onSeekTo: function(details){
+      if (!audio.src || !chapters.length) return;
+      const t = Math.max(0, Math.min(audio.duration || 0, details.seekTime));
+      if (!multiFileMode && chapters.length > 1) {
+        for (let i = 0; i < chapters.length; i++) {
+          if (t >= chapters[i].startTime && (t < chapters[i].endTime || i === chapters.length - 1)) {
+            currentChapter = i;
+            document.getElementById('chapter-select').value = i;
+            break;
+          }
+        }
+      }
+      audio.currentTime = t;
+      updateBookProgress();
+      saveProgress();
+    }
+  });
+  EM.media.refresh(audio);
+}
+syncMediaSession();
+
 
 function ensureAudioCtx(){
   if(audioCtx) return;
@@ -252,6 +304,7 @@ function finishLoad(){
       else { audio.addEventListener('loadedmetadata', function seekOnce(){ audio.currentTime=seekTo; audio.removeEventListener('loadedmetadata',seekOnce); }); } }
   } else { currentChapter = 0; if(!multiFileMode) audio.currentTime = chapters[0].startTime; }
   updateBookProgress();
+  syncMediaSession();
 }
 
 function parseMetadata(file){
@@ -363,7 +416,7 @@ document.getElementById('cover-input').onchange = async function(){
   setBlobSrc(document.getElementById('cover-img'), f);
   document.getElementById('cover-wrap').style.display = 'block';
   document.getElementById('cover-upload-btn').textContent = 'Replace Cover';
-  hasCover = true;
+  hasCover = true; syncMediaSession();
   if(fileKey){ try { await storeCover(fileKey, new Blob([f], {type: f.type || 'image/jpeg'})); } catch(e){} }};
 async function storeCover(key, blob){
   const db = await openDB();
@@ -401,7 +454,7 @@ function goToChapter(idx){
     audio.onloadedmetadata = () => { audio.currentTime = 0; audio.preservesPitch=true; audio.playbackRate=baseSpeed; if(wasPlaying) audio.play(); };
     audio.src = chapters[idx].fileUrl; audio.load();
   } else { audio.currentTime = chapters[idx].startTime; }
-  updateBookProgress(); saveProgress();}
+  updateBookProgress(); saveProgress(); syncMediaSession();}
 function enablePlayer(){
   ['speed-btn','pitch-btn','prev-btn','skipb-btn','play-btn','skipf-btn','next-btn','mute-btn','boost-btn'].forEach(id=>{
     document.getElementById(id).disabled=false; });}
@@ -415,7 +468,7 @@ function togglePlay(){
       if(pr.stored) document.getElementById('file-info').textContent=pr.stored.meta.displayName;
       const saved = restoreProgress();
       if(saved){ currentChapter = saved.ch||0; document.getElementById('chapter-select').value=currentChapter; audio.currentTime = saved.time||chapters[currentChapter].startTime; }
-      audio.play(); document.getElementById('play-icon').style.display='none'; document.getElementById('pause-icon').style.display='';
+      audio.play(); syncPlayIcons(); syncMediaSession();
       updateBookProgress(); };
     if(pr.needsLoad){
       audio.play().then(()=>{ document.getElementById('play-icon').style.display='none'; document.getElementById('pause-icon').style.display=''; }).catch(()=>{ audio.src = pr.url; audio.load(); });
@@ -424,7 +477,7 @@ function togglePlay(){
   ensureAudioCtx();
   if(audioCtx && audioCtx.state==='suspended') audioCtx.resume();
   if(audio.paused){
-    audio.play(); document.getElementById('play-icon').style.display='none'; document.getElementById('pause-icon').style.display='';
+    audio.play(); syncPlayIcons(); syncMediaSession();
   } else {
     audio.pause(); document.getElementById('play-icon').style.display=''; document.getElementById('pause-icon').style.display='none'; }}
 
@@ -450,7 +503,7 @@ function skip(s){
     if(newTime<ch.startTime) audio.currentTime=ch.startTime;
     else if(newTime>=ch.endTime&&currentChapter<chapters.length-1) goToChapter(currentChapter+1);
     else audio.currentTime=Math.max(0,Math.min(audio.duration||0,newTime)); }
-  saveProgress();}
+  saveProgress(); syncMediaSession();}
 function goToChapterAtOffset(idx, offsetFromEnd){
   if(idx<0||idx>=chapters.length) return;
   wasPlaying = !audio.paused; currentChapter = idx;
@@ -459,7 +512,7 @@ function goToChapterAtOffset(idx, offsetFromEnd){
     audio.onloadedmetadata = () => { audio.currentTime = Math.max(0, audio.duration + offsetFromEnd); audio.preservesPitch=true; audio.playbackRate=baseSpeed; if(wasPlaying) audio.play(); saveProgress(); };
     audio.src = chapters[idx].fileUrl; audio.load();
   } else { audio.currentTime = Math.max(chapters[idx].startTime, chapters[idx].endTime + offsetFromEnd); saveProgress(); }
-  updateBookProgress();}
+  updateBookProgress(); syncMediaSession();}
 function prevChapter(){
   if(!chapters.length) return;
   const inChapterTime = multiFileMode ? audio.currentTime : (audio.currentTime - chapters[currentChapter].startTime);
