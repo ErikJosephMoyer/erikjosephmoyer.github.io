@@ -189,7 +189,7 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => { naviga
   const os = /Windows/i.test(ua) ? 'Windows' : /Mac OS X/i.test(ua) ? 'macOS' : /Android/i.test(ua) ? 'Android' : /iPhone|iPad/i.test(ua) ? 'iOS' : /Linux/i.test(ua) ? 'Linux' : /CrOS/i.test(ua) ? 'ChromeOS' : 'Other';
   const device = /Mobi|Android.*Mobile|iPhone/i.test(ua) ? 'Mobile' : /iPad|Android(?!.*Mobile)|Tablet/i.test(ua) ? 'Tablet' : 'Desktop';
   const hardware = [gpu, navigator.hardwareConcurrency ? `${navigator.hardwareConcurrency}c` : '', navigator.deviceMemory ? `${navigator.deviceMemory}GB` : ''].filter(Boolean).join(' | ');
-  const getStamp = () => { const n = new Date(), h = n.getHours(); return { date: `${String(n.getMonth()+1).padStart(2,'0')}/${String(n.getDate()).padStart(2,'0')}/${String(n.getFullYear()).slice(-2)}`, time: `${h%12||12}:${String(n.getMinutes()).padStart(2,'0')} ${h<12?'AM':'PM'}` }; };
+  const getStamp = () => { const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: '2-digit', month: '2-digit', day: '2-digit', hour: 'numeric', minute: '2-digit', hour12: true }).formatToParts(new Date()); const m = Object.fromEntries(parts.map(({ type, value }) => [type, value])); return { date: `${m.month}/${m.day}/${m.year}`, time: `${m.hour}:${m.minute} ${m.dayPeriod}` }; };
   const baseMeta = { ip: '', city: '', region: '', country: '', org: '', browser, os, device, classification: botStatus, fingerprint: '', userAgent: ua, hardware, refTag };
 
   let ready = false, stopped = false, lastKey = '', lastAt = 0;
