@@ -24,6 +24,11 @@ button{background:#fff;color:#2a2a2a;border:none;font:16pt 'EB Garamond',serif;c
 button:hover{background:#ccc}
 button:disabled{background:#555;color:#888;cursor:default}
 #upload-btn,#run-btn{display:block;margin:0 auto 8pt;min-width:180px;max-width:250px}
+.input-row{display:flex;gap:8px;align-items:stretch;margin:0 0 8pt}
+#source-input{flex:1;min-width:0;background:transparent;border:1px solid #fff;color:#fff;font:15pt/1.2 'EB Garamond',serif;padding:6px 10px}
+#source-input::placeholder{color:#888}
+#source-input:focus{outline:none;border-color:#fff}
+#paste-btn{flex:0 0 auto;padding:4px 12px}
 #file-info{text-align:center;font-size:14pt;color:white;margin:0 0 8pt}
 #status{text-align:center;font-size:16pt;color:white;margin:0 0 8pt}
 #preview-area{margin:0 0 8pt;text-align:center}
@@ -35,7 +40,8 @@ button:disabled{background:#555;color:#888;cursor:default}
 #progress-bar{width:100%;height:6px;background:#444;border-radius:3px;overflow:hidden;margin:0 0 8pt}
 #progress-fill{height:100%;background:#fff;width:0%;transition:width 0.2s}
 #file-input{display:none}
-@media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}}
+body.drag-over{outline:2px dashed #fff;outline-offset:-8px}
+@media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}.input-row{flex-wrap:wrap}#paste-btn{width:100%}}
 </style>
 
 <link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
@@ -45,13 +51,17 @@ button:disabled{background:#555;color:#888;cursor:default}
 
 <button id="upload-btn" onclick="document.getElementById('file-input').click()">Upload Image or PDF</button>
 <input type="file" id="file-input" accept="image/*,.pdf">
+<div class="input-row">
+  <input type="text" id="source-input" placeholder="Paste image (Cmd+V) or image/PDF URL..." autocomplete="off" spellcheck="false">
+  <button type="button" id="paste-btn" onclick="pasteFromClipboard()">Paste</button>
+</div>
 <div id="file-info">No file selected</div>
 
 <div id="preview-area"></div>
 
 <button id="run-btn" disabled onclick="runOCR()">Run OCR</button>
 <div id="progress-bar"><div id="progress-fill"></div></div>
-<div id="status">Status: Ready — upload an image or PDF</div>
+<div id="status">Status: Ready — upload, paste, or enter an image/PDF link</div>
 
 <textarea id="output" placeholder="Recognized text will appear here..." readonly style="resize: vertical; max-width: 100%;"></textarea>
 
@@ -66,24 +76,126 @@ var inputFile = null;
 var inputType = null;
 var pdfPages = [];
 var lastOutput = '';
+var activeToken = 0;
 
-document.getElementById('file-input').onchange = async function () {
-  inputFile = this.files[0];
-  if (!inputFile) return;
-  var ext = inputFile.name.split('.').pop().toLowerCase();
-  document.getElementById('file-info').textContent = inputFile.name + ' (' + Math.round(inputFile.size / 1024) + ' KB)';
+/* ───────── PERSISTENT WORKER POOL (WARM-UP + PARALLEL PASSES) ─────────
+ * Keep 2 warm Tesseract workers ready in the background so OCR starts
+ * immediately and runs PSM 6 + PSM 4 concurrently instead of serially.
+ */
+var workerPoolPromise = null;
+var workerModelLabel = 'high-accuracy';
+
+function createConfiguredWorker(onProg) {
+  return Tesseract.createWorker('eng', 1, {
+    langPath: 'https://tessdata.projectnaptha.com/4.0.0_best',
+    logger: function (m) {
+      if (m.status === 'recognizing text' && typeof m.progress === 'number' && onProg) {
+        onProg(m.progress);
+      }
+    }
+  }).catch(function () {
+    workerModelLabel = 'fast';
+    return Tesseract.createWorker('eng', 1, {
+      logger: function (m) {
+        if (m.status === 'recognizing text' && typeof m.progress === 'number' && onProg) {
+          onProg(m.progress);
+        }
+      }
+    });
+  });
+}
+
+var passProgress = [0, 0];
+var activeProgressCb = null;
+
+function getWorkerPool() {
+  if (!workerPoolPromise) {
+    workerPoolPromise = Promise.all([
+      createConfiguredWorker(function (p) { passProgress[0] = p; if (activeProgressCb) activeProgressCb(); }),
+      createConfiguredWorker(function (p) { passProgress[1] = p; if (activeProgressCb) activeProgressCb(); })
+    ]).catch(function (err) {
+      workerPoolPromise = null;
+      throw err;
+    });
+  }
+  return workerPoolPromise;
+}
+
+// Pre-warm OCR workers right after page load so first paste/link runs fast
+window.addEventListener('load', function () {
+  setTimeout(function () { getWorkerPool().catch(function () {}); }, 250);
+});
+
+/* ───────── INPUT LOADING (FILE, PASTE, DRAG-DROP, OR URL) ───────── */
+function extFromMime(mime) {
+  var m = (mime || '').toLowerCase().split(';')[0].trim();
+  if (m === 'application/pdf') return 'pdf';
+  if (m === 'image/png') return 'png';
+  if (m === 'image/webp') return 'webp';
+  if (m === 'image/gif') return 'gif';
+  if (m === 'image/bmp') return 'bmp';
+  if (m === 'image/tiff') return 'tiff';
+  if (m === 'image/jpeg' || m === 'image/jpg') return 'jpg';
+  return '';
+}
+
+function guessNameFromUrl(urlStr, mime) {
+  try {
+    if (/^data:/i.test(urlStr)) {
+      var ext = extFromMime(mime) || 'png';
+      return 'pasted-image.' + ext;
+    }
+    var u = new URL(urlStr, location.href);
+    var base = decodeURIComponent(u.pathname.split('/').pop() || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (base && /\.[a-z0-9]{2,5}$/i.test(base)) return base;
+    var ext2 = extFromMime(mime) || 'png';
+    return (base || 'linked-image') + '.' + ext2;
+  } catch (e) {
+    return 'linked-image.' + (extFromMime(mime) || 'png');
+  }
+}
+
+async function ingestBlob(blob, name, autoRun) {
+  var token = ++activeToken;
+  var mime = (blob.type || '').toLowerCase();
+  var ext = (name.split('.').pop() || '').toLowerCase();
+  if (!extFromMime(mime) && !['pdf','png','jpg','jpeg','webp','gif','bmp','tiff','tif'].includes(ext)) {
+    // Sniff magic bytes for PDF or common image headers
+    var head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    if (head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46) {
+      mime = 'application/pdf';
+      if (!name.toLowerCase().endsWith('.pdf')) name += '.pdf';
+    } else if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47) {
+      mime = 'image/png';
+    } else if (head[0] === 0xFF && head[1] === 0xD8) {
+      mime = 'image/jpeg';
+    } else if (head[0] === 0x52 && head[1] === 0x49 && head[8] === 0x57 && head[9] === 0x45) {
+      mime = 'image/webp';
+    }
+  }
+
+  var fileObj = (blob instanceof File && blob.name === name)
+    ? blob
+    : new File([blob], name, { type: mime || blob.type || 'image/png' });
+
+  inputFile = fileObj;
+  ext = fileObj.name.split('.').pop().toLowerCase();
+  var kb = Math.max(1, Math.round(fileObj.size / 1024));
+  document.getElementById('file-info').textContent = fileObj.name + ' (' + kb + ' KB)';
   document.getElementById('upload-btn').textContent = 'Replace File';
+
   var prev = document.getElementById('preview-area');
   prev.innerHTML = '';
   pdfPages = [];
 
-  if (ext === 'pdf') {
+  if (ext === 'pdf' || mime === 'application/pdf') {
     inputType = 'pdf';
     document.getElementById('status').textContent = 'Status: Rendering PDF pages...';
     try {
       var pdfjsLib = await import('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.269/pdf.min.mjs');
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.0.269/pdf.worker.min.mjs';
-      var pdf = await pdfjsLib.getDocument({ data: await inputFile.arrayBuffer() }).promise;
+      var pdf = await pdfjsLib.getDocument({ data: await fileObj.arrayBuffer() }).promise;
+      if (token !== activeToken) return;
       for (var i = 1; i <= pdf.numPages; i++) {
         var pg = await pdf.getPage(i);
         var vp = pg.getViewport({ scale: 2 });
@@ -108,17 +220,261 @@ document.getElementById('file-input').onchange = async function () {
   } else {
     inputType = 'image';
     var img = document.createElement('img');
-    var prevUrl = URL.createObjectURL(inputFile);
+    var prevUrl = URL.createObjectURL(fileObj);
     img.src = prevUrl;
     img.alt = 'Image preview';
-    // Free the URL after the image has decoded; the rendered <img> retains
-    // pixels via the layout tree without needing the blob alive.
-    img.onload = function(){ try { URL.revokeObjectURL(prevUrl); } catch(e){} };
+    img.onload = function () { try { URL.revokeObjectURL(prevUrl); } catch (e) {} };
+    img.onerror = function () {
+      try { URL.revokeObjectURL(prevUrl); } catch (e) {}
+      document.getElementById('status').textContent = 'Status: Unsupported or unreadable image';
+      document.getElementById('run-btn').disabled = true;
+    };
     prev.appendChild(img);
     document.getElementById('status').textContent = 'Status: Ready';
   }
   document.getElementById('run-btn').disabled = false;
+  if (autoRun) await runOCR();
+}
+
+function loadViaCanvasFallback(urlStr) {
+  return new Promise(function (resolve, reject) {
+    var img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = function () {
+      try {
+        var c = document.createElement('canvas');
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        c.getContext('2d').drawImage(img, 0, 0);
+        c.toBlob(function (b) {
+          if (b) resolve(b);
+          else reject(new Error('Canvas export blocked'));
+        }, 'image/png');
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = function () { reject(new Error('Image load failed')); };
+    img.src = urlStr;
+  });
+}
+
+async function fetchUrlAsBlob(rawUrl) {
+  var u = rawUrl.trim();
+  if (/^data:(image\/|application\/pdf)/i.test(u)) {
+    var rData = await fetch(u);
+    return { blob: await rData.blob(), finalUrl: u };
+  }
+  if (!/^https?:\/\//i.test(u)) {
+    if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(u)) u = 'https://' + u;
+    else throw new Error('Enter a valid http(s) image or PDF URL');
+  }
+
+  // Try direct fetch first, then CORS-enabled public fallbacks if the origin lacks Access-Control-Allow-Origin
+  var attempts = [
+    u,
+    'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+    'https://corsproxy.io/?url=' + encodeURIComponent(u)
+  ];
+
+  var lastErr = null;
+  for (var i = 0; i < attempts.length; i++) {
+    try {
+      var ctrl = new AbortController();
+      var timer = setTimeout(function () { ctrl.abort(); }, 12000);
+      var resp = await fetch(attempts[i], { signal: ctrl.signal, mode: 'cors' });
+      clearTimeout(timer);
+      if (!resp.ok) { lastErr = new Error('HTTP ' + resp.status); continue; }
+      var ct = (resp.headers.get('content-type') || '').toLowerCase();
+      var blob = await resp.blob();
+      if (ct.indexOf('text/html') >= 0 && !/\.pdf(\?|$)/i.test(u)) {
+        // Check if HTML page has an og:image or twitter:image we can extract
+        var htmlTxt = await blob.text();
+        var ogMatch = htmlTxt.match(/<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']/i)
+                   || htmlTxt.match(/<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']/i);
+        if (ogMatch && ogMatch[1]) {
+          var resolvedImg = new URL(ogMatch[1], u).href;
+          return await fetchUrlAsBlob(resolvedImg);
+        }
+        lastErr = new Error('Link points to a webpage without a direct image');
+        continue;
+      }
+      return { blob: blob, finalUrl: u };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+
+  // Final fallback: anonymous Image element + canvas export
+  try {
+    var canvasBlob = await loadViaCanvasFallback(u);
+    return { blob: canvasBlob, finalUrl: u };
+  } catch (e2) {
+    throw lastErr || e2 || new Error('Could not fetch link (blocked by host CORS)');
+  }
+}
+
+async function loadFromUrl(rawUrl, autoRun) {
+  var trimmed = (rawUrl || '').trim();
+  if (!trimmed) return;
+  document.getElementById('status').textContent = 'Status: Fetching link...';
+  document.getElementById('run-btn').disabled = true;
+  try {
+    var fetched = await fetchUrlAsBlob(trimmed);
+    var fname = guessNameFromUrl(fetched.finalUrl, fetched.blob.type);
+    await ingestBlob(fetched.blob, fname, autoRun);
+  } catch (err) {
+    document.getElementById('status').textContent = 'Status: Could not load link — ' + (err && err.message || err);
+  }
+}
+
+function extractUrlFromText(txt) {
+  var t = (txt || '').trim();
+  if (!t) return '';
+  if (/^data:(image\/|application\/pdf)/i.test(t)) return t;
+  var m = t.match(/https?:\/\/[^\s"'<>]+/i);
+  if (m) return m[0];
+  if (/^[a-z0-9.-]+\.[a-z]{2,}\/[^\s"'<>]+/i.test(t)) return 'https://' + t;
+  return '';
+}
+
+function extractUrlFromHtml(htmlStr) {
+  if (!htmlStr) return '';
+  var m = htmlStr.match(/<img[^>]+src=["']([^"']+)["']/i);
+  return m ? m[1] : '';
+}
+
+document.getElementById('file-input').onchange = async function () {
+  var f = this.files[0];
+  if (!f) return;
+  document.getElementById('source-input').value = '';
+  await ingestBlob(f, f.name, false);
 };
+
+// Global paste listener (works anywhere on the page, including inside #source-input)
+document.addEventListener('paste', async function (e) {
+  var cd = e.clipboardData || window.clipboardData;
+  if (!cd) return;
+
+  // 1. Check for pasted image or PDF file in clipboard items
+  var items = cd.items ? Array.from(cd.items) : [];
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].kind === 'file') {
+      var file = items[i].getAsFile();
+      if (file && (file.type.indexOf('image/') === 0 || file.type === 'application/pdf')) {
+        e.preventDefault();
+        var ext = extFromMime(file.type) || 'png';
+        var name = (file.name && file.name !== 'image.png') ? file.name : ('pasted-' + Date.now() + '.' + ext);
+        document.getElementById('source-input').value = '[' + name + ']';
+        await ingestBlob(file, name, true);
+        return;
+      }
+    }
+  }
+  if (cd.files && cd.files.length > 0) {
+    var f0 = cd.files[0];
+    if (f0.type.indexOf('image/') === 0 || f0.type === 'application/pdf') {
+      e.preventDefault();
+      var ext2 = extFromMime(f0.type) || 'png';
+      var name2 = f0.name || ('pasted-' + Date.now() + '.' + ext2);
+      document.getElementById('source-input').value = '[' + name2 + ']';
+      await ingestBlob(f0, name2, true);
+      return;
+    }
+  }
+
+  // 2. Check for pasted HTML <img> or URL text
+  var htmlData = cd.getData('text/html');
+  var textData = cd.getData('text/plain');
+  var foundUrl = extractUrlFromText(textData) || extractUrlFromHtml(htmlData);
+  if (foundUrl) {
+    e.preventDefault();
+    document.getElementById('source-input').value = foundUrl;
+    await loadFromUrl(foundUrl, true);
+  }
+});
+
+// Explicit Paste button (reads system clipboard via navigator.clipboard)
+async function pasteFromClipboard() {
+  var inp = document.getElementById('source-input');
+  var typedUrl = extractUrlFromText(inp.value);
+  if (typedUrl && !/^\[/.test(inp.value.trim())) {
+    await loadFromUrl(typedUrl, true);
+    return;
+  }
+  if (!navigator.clipboard) {
+    inp.focus();
+    document.getElementById('status').textContent = 'Status: Press Cmd+V / Ctrl+V to paste';
+    return;
+  }
+  try {
+    if (navigator.clipboard.read) {
+      var clipItems = await navigator.clipboard.read();
+      for (var i = 0; i < clipItems.length; i++) {
+        var types = clipItems[i].types || [];
+        var mediaType = types.find(function (t) { return t.indexOf('image/') === 0 || t === 'application/pdf'; });
+        if (mediaType) {
+          var blob = await clipItems[i].getType(mediaType);
+          var ext = extFromMime(mediaType) || 'png';
+          var name = 'pasted-' + Date.now() + '.' + ext;
+          inp.value = '[' + name + ']';
+          await ingestBlob(blob, name, true);
+          return;
+        }
+      }
+    }
+    if (navigator.clipboard.readText) {
+      var txt = await navigator.clipboard.readText();
+      var url = extractUrlFromText(txt);
+      if (url) {
+        inp.value = url;
+        await loadFromUrl(url, true);
+        return;
+      }
+    }
+    document.getElementById('status').textContent = 'Status: Clipboard has no image or URL';
+  } catch (err) {
+    inp.focus();
+    document.getElementById('status').textContent = 'Status: Press Cmd+V / Ctrl+V to paste';
+  }
+}
+
+// Pressing Enter in the URL box fetches and immediately runs OCR
+document.getElementById('source-input').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    var u = extractUrlFromText(this.value) || this.value.trim();
+    if (u && !/^\[/.test(u)) loadFromUrl(u, true);
+  }
+});
+
+// Drag-and-drop image/PDF/link anywhere onto the page
+document.addEventListener('dragover', function (e) {
+  e.preventDefault();
+  document.body.classList.add('drag-over');
+});
+document.addEventListener('dragleave', function (e) {
+  if (e.target === document.documentElement || e.target === document.body) {
+    document.body.classList.remove('drag-over');
+  }
+});
+document.addEventListener('drop', async function (e) {
+  e.preventDefault();
+  document.body.classList.remove('drag-over');
+  var dt = e.dataTransfer;
+  if (!dt) return;
+  if (dt.files && dt.files.length > 0) {
+    var f = dt.files[0];
+    document.getElementById('source-input').value = '';
+    await ingestBlob(f, f.name, true);
+    return;
+  }
+  var u = extractUrlFromText(dt.getData('text/uri-list') || dt.getData('text/plain')) || extractUrlFromHtml(dt.getData('text/html'));
+  if (u) {
+    document.getElementById('source-input').value = u;
+    await loadFromUrl(u, true);
+  }
+});
 
 /* ───────── PREPROCESSING ─────────
  * Modern Tesseract LSTM handles grayscale natively — heavy binarization
@@ -128,9 +484,7 @@ document.getElementById('file-input').onchange = async function () {
  *  1. Sample corners → detect background brightness.
  *  2. Convert to grayscale.
  *  3. Invert if bg is dark (Tesseract trained on dark-text-on-light).
- *  4. Upscale to ~2x or until long side ≥ 1800px (LSTM loves DPI).
- *
- * Trust Tesseract's own noise tolerance + the post-processor for icon junk.
+ *  4. Upscale small images moderately (~1500px long side) for speed + accuracy.
  */
 function preprocess(srcCanvas) {
   var W = srcCanvas.width, H = srcCanvas.height;
@@ -138,11 +492,11 @@ function preprocess(srcCanvas) {
   var d = ctx.getImageData(0, 0, W, H);
   var data = d.data;
 
-  // Sample corner regions to detect background brightness
   function avgRegionLum(x, y, w, h) {
     var sum = 0, n = 0;
-    for (var yy = y; yy < Math.min(y + h, H); yy++) {
-      for (var xx = x; xx < Math.min(x + w, W); xx++) {
+    var x0 = Math.max(0, x), y0 = Math.max(0, y);
+    for (var yy = y0; yy < Math.min(y0 + h, H); yy++) {
+      for (var xx = x0; xx < Math.min(x0 + w, W); xx++) {
         var i = (yy * W + xx) * 4;
         sum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
         n++;
@@ -158,7 +512,6 @@ function preprocess(srcCanvas) {
   ) / 4;
   var darkBg = bgLum < 128;
 
-  // Grayscale + optional inversion
   for (var i = 0; i < data.length; i += 4) {
     var lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
     if (darkBg) lum = 255 - lum;
@@ -169,10 +522,9 @@ function preprocess(srcCanvas) {
   work.width = W; work.height = H;
   work.getContext('2d').putImageData(d, 0, 0);
 
-  // Upscale small images
   var maxDim = Math.max(W, H);
-  if (maxDim < 1800) {
-    var scale = Math.min(3, 1800 / maxDim);
+  if (maxDim < 1500) {
+    var scale = Math.min(2.2, 1500 / maxDim);
     var up = document.createElement('canvas');
     up.width = Math.round(W * scale);
     up.height = Math.round(H * scale);
@@ -193,21 +545,15 @@ function imageToCanvas(file) {
       c.width = img.naturalWidth;
       c.height = img.naturalHeight;
       c.getContext('2d').drawImage(img, 0, 0);
-      try { URL.revokeObjectURL(img.src); } catch(e){}
+      try { URL.revokeObjectURL(img.src); } catch (e) {}
       resolve(c);
     };
-    img.onerror = function(e){ try { URL.revokeObjectURL(img.src); } catch(_){} reject(e); };
+    img.onerror = function (e) { try { URL.revokeObjectURL(img.src); } catch (_) {} reject(e); };
     img.src = URL.createObjectURL(file);
   });
 }
 
-/* ───────── POST-PROCESSING ─────────
- * Clean up common Tesseract artifacts:
- *  - Drop short leading "junk" tokens (icon mis-reads).
- *  - Restore common file extensions where a small period got dropped.
- *  - Normalize l/I confusion before known suffixes.
- *  - Trim and collapse whitespace.
- */
+/* ───────── POST-PROCESSING ───────── */
 function postProcess(text) {
   var lines = text.split('\n').map(function (l) { return l.replace(/\s+/g, ' ').trim(); });
   var out = [];
@@ -218,11 +564,8 @@ function postProcess(text) {
     var line = lines[li];
     if (!line) { out.push(''); continue; }
 
-    // Strip leading 1-3 letter "junk" token followed by a much longer real word
     var m = line.match(/^([A-Za-z]{1,3})\s+(\S{4,}.*)$/);
     if (m && !commonShort.test(m[1])) {
-      // If first token is 1-3 capital letters with no real-word feel, drop it
-      // (avoids removing legit short words like "An", "The", "USA")
       if (m[1].length <= 2 && /[A-Z]/.test(m[1]) && !/^(US|UK|DC|CA|NY|TX|FL|UV|AI|ML|PR|CV|HR|HQ|VP|GM|TV|FM|AM|EU|UN)$/i.test(m[1])) {
         line = m[2];
       } else if (m[1].length === 3 && /^[A-Z]+$/.test(m[1]) && !/^(USA|FBI|CIA|DOJ|NYC|CEO|CFO|CTO|MBA|PhD|MFA|EMS|EMT)$/i.test(m[1])) {
@@ -230,20 +573,16 @@ function postProcess(text) {
       }
     }
 
-    // Restore missing period before known extensions
     line = line.replace(new RegExp('([a-zA-Z0-9_])(' + EXT_LIST.join('|') + ')\\b', 'g'),
       function (full, prev, ext) { return prev + '.' + ext; });
 
-    // Fix .xIsx / .xlsx variants → .xlsx (Tesseract often confuses I/l)
     line = line.replace(/\.x[Il1]sx\b/gi, '.xlsx');
     line = line.replace(/\.d[o0]cx?\b/gi, function (m) { return m.toLowerCase().replace(/0/g, 'o'); });
-    // Collapse "filename .ext" → "filename.ext" (stray space before extension)
     line = line.replace(new RegExp('(\\S)\\s+\\.(' + EXT_LIST.join('|') + ')\\b', 'g'), '$1.$2');
 
     out.push(line);
   }
 
-  // Collapse 3+ blank lines into 2
   var collapsed = [];
   var blanks = 0;
   for (var i = 0; i < out.length; i++) {
@@ -253,13 +592,11 @@ function postProcess(text) {
   return collapsed.join('\n').trim();
 }
 
-/* ───────── OCR RUN ─────────
- * Higher-accuracy 'best' Tesseract model. Run with PSM 6 (single uniform block)
- * AND PSM 4 (single column variable text), pick whichever has higher mean
- * word confidence with a small bonus for word count.
- */
+/* ───────── OCR RUN (PARALLEL DUAL-PSM ON WARM WORKERS) ───────── */
+var isRunningOCR = false;
 async function runOCR() {
-  if (!inputFile) return;
+  if (!inputFile || isRunningOCR) return;
+  isRunningOCR = true;
   document.getElementById('run-btn').disabled = true;
   document.getElementById('output').value = '';
   lastOutput = '';
@@ -272,19 +609,19 @@ async function runOCR() {
   } catch (e) {
     document.getElementById('status').textContent = 'Status: Error loading file - ' + e.message;
     document.getElementById('run-btn').disabled = false;
+    isRunningOCR = false;
     return;
   }
 
-  document.getElementById('status').textContent = 'Status: Loading high-accuracy OCR model (one-time, may take a moment)...';
-  var PSMS = ['6', '4'];
-  var totalPasses = Math.max(1, canvases.length * PSMS.length);
-  var completedPasses = 0;
-  var ocrStartMs = 0;
+  var totalPages = Math.max(1, canvases.length);
+  var completedPages = 0;
+  var ocrStartMs = Date.now();
   var ocrProgState = { maxPct: 0 };
-  var ocrFallbackSec = Math.max(15, totalPasses * 4);
-  function updateOcrProgress(passFrac) {
-    if (!ocrStartMs) ocrStartMs = Date.now();
-    var overall = Math.max(0, Math.min(1, (completedPasses + Math.max(0, Math.min(1, passFrac || 0))) / totalPasses));
+  var ocrFallbackSec = Math.max(12, totalPages * 3);
+
+  function updateOcrProgress() {
+    var curPageFrac = (passProgress[0] + passProgress[1]) / 2;
+    var overall = Math.max(0, Math.min(1, (completedPages + curPageFrac) / totalPages));
     document.getElementById('progress-fill').style.width = Math.round(overall * 100) + '%';
     if (window.EM && EM.formatProgress) {
       document.getElementById('status').textContent = EM.formatProgress('Status: Scanning', overall, ocrStartMs, ocrFallbackSec, ocrProgState);
@@ -293,61 +630,53 @@ async function runOCR() {
       document.getElementById('status').textContent = 'Status: Scanning, ' + pct + '% Complete, 1 Minute Left';
     }
   }
-  var worker;
+
+  document.getElementById('status').textContent = 'Status: Scanning, 0% Complete, 1 Minute Left';
+  var workers;
   try {
-    worker = await Tesseract.createWorker('eng', 1, {
-      langPath: 'https://tessdata.projectnaptha.com/4.0.0_best',
-      logger: function (m) {
-        if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-          updateOcrProgress(m.progress);
-        }
-      }
-    });
-  } catch (e) {
-    // Fall back to default fast model. If THIS also fails, surface the
-    // error to the user instead of leaving them with a stuck disabled button.
-    try {
-      worker = await Tesseract.createWorker('eng', 1, {
-        logger: function (m) {
-          if (m.status === 'recognizing text' && typeof m.progress === 'number') {
-            updateOcrProgress(m.progress);
-          }
-        }
-      });
-    } catch (e2) {
-      document.getElementById('status').textContent = 'Status: Could not load OCR model — ' + (e2 && e2.message || e2);
-      document.getElementById('run-btn').disabled = false;
-      return;
-    }
+    workers = await getWorkerPool();
+  } catch (e2) {
+    document.getElementById('status').textContent = 'Status: Could not load OCR model — ' + (e2 && e2.message || e2);
+    document.getElementById('run-btn').disabled = false;
+    isRunningOCR = false;
+    return;
   }
 
-  // Wrap the recognize loop in try/finally so the worker is ALWAYS terminated
-  // even on malformed input or a network blip mid-page. Without this, every
-  // failed run leaks one Tesseract worker (~15-30MB).
+  activeProgressCb = updateOcrProgress;
   try {
-    ocrStartMs = Date.now();
     var allResults = [];
-    for (var p = 0; p < canvases.length; p++) {
-      updateOcrProgress(0);
-      var pre = preprocess(canvases[p]);
+    var PSMS = ['6', '4'];
 
-      var attempts = [];
-      for (var ps = 0; ps < PSMS.length; ps++) {
-        updateOcrProgress(0);
-        await worker.setParameters({ tessedit_pageseg_mode: PSMS[ps], preserve_interword_spaces: '1' });
-        var res = await worker.recognize(pre);
-        completedPasses++;
+    for (var p = 0; p < canvases.length; p++) {
+      passProgress[0] = 0;
+      passProgress[1] = 0;
+      updateOcrProgress();
+
+      var pre = preprocess(canvases[p]);
+      var imgDataUrl = pre.toDataURL('image/png');
+
+      // Run PSM 6 and PSM 4 in parallel across the 2 warm workers (~2x speedup)
+      var attempts = await Promise.all(PSMS.map(async function (psm, idx) {
+        var w = workers[idx];
+        await w.setParameters({ tessedit_pageseg_mode: psm, preserve_interword_spaces: '1' });
+        var res = await w.recognize(imgDataUrl);
+        passProgress[idx] = 1;
+        updateOcrProgress();
         var words = (res.data && res.data.words) || [];
         var meanConf = 0;
         if (words.length) {
           var sum = 0;
-          for (var w = 0; w < words.length; w++) sum += words[w].confidence;
+          for (var wi = 0; wi < words.length; wi++) sum += words[wi].confidence;
           meanConf = sum / words.length;
         }
-        attempts.push({ text: (res.data.text || '').trim(), conf: meanConf, words: words.length });
-      }
+        return { text: (res.data.text || '').trim(), conf: meanConf, words: words.length };
+      }));
+
       attempts.sort(function (a, b) { return (b.conf + b.words * 0.05) - (a.conf + a.words * 0.05); });
       allResults.push(attempts[0]);
+      completedPages++;
+      passProgress[0] = 0;
+      passProgress[1] = 0;
 
       var partial = allResults.map(function (r, i) {
         return canvases.length > 1 ? '\n=== Page ' + (i + 1) + ' ===\n\n' + postProcess(r.text) : postProcess(r.text);
@@ -373,8 +702,9 @@ async function runOCR() {
   } catch (e) {
     document.getElementById('status').textContent = 'Status: OCR failed — ' + (e && e.message || e);
   } finally {
-    try { await worker.terminate(); } catch(_) {}
-    document.getElementById('run-btn').disabled = false;
+    activeProgressCb = null;
+    isRunningOCR = false;
+    document.getElementById('run-btn').disabled = !inputFile;
   }
 }
 
@@ -389,10 +719,12 @@ function downloadTxt() {
   a.href = URL.createObjectURL(blob);
   a.download = name + '.txt';
   a.click();
-  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 100);
+  setTimeout(function () { URL.revokeObjectURL(a.href); }, 100);
 }
 function clearAll() {
+  activeToken++;
   inputFile = null; inputType = null; pdfPages = []; lastOutput = '';
+  document.getElementById('source-input').value = '';
   document.getElementById('output').value = '';
   document.getElementById('preview-area').innerHTML = '';
   document.getElementById('file-info').textContent = 'No file selected';
@@ -402,7 +734,7 @@ function clearAll() {
   document.getElementById('copy-btn').disabled = true;
   document.getElementById('dl-btn').disabled = true;
   document.getElementById('clear-btn').disabled = true;
-  document.getElementById('status').textContent = 'Status: Ready';
+  document.getElementById('status').textContent = 'Status: Ready — upload, paste, or enter an image/PDF link';
 }
 </script>
 <div class="site-foot"><div class="linkbar"><span class="lr"><a href="/">Home</a> | <a href="/tech/">Tech</a> || <a href="/audiobooker/">Audiobooker</a> | <a href="/converter/">Converter</a> | <a href="/dictator/">Dictator</a> | <a href="/musicker/">Musicker</a> | </span><span class="lr"><a href="/narrator/">Narrator</a> | <a href="/reader/">Reader</a> | <a href="/scanner/">Scanner</a> | <a href="/translator/">Translator</a> | <a href="/typesetter/">Typesetter</a></span></div><br><img class="site-logo" src="/images/Logophile.webp" alt="EM" style="width:100px;height:100px;display:block;margin:8pt auto 8pt;border-radius:50%"></div>
