@@ -25,20 +25,18 @@ button:hover{background:#ccc}
 button:disabled{background:#555;color:#888;cursor:default}
 #upload-btn,#run-btn{display:block;margin:0 auto 8pt;min-width:180px;max-width:250px}
 .input-row{display:flex;gap:8px;align-items:stretch;margin:0 0 8pt}
-#source-input{flex:1;min-width:0;background:transparent;border:1px solid #fff;color:#fff;font:15pt/1.2 'EB Garamond',serif;padding:6px 10px}
+#source-input{flex:1;min-width:0;background:transparent;border:1px solid #fff;color:#fff;font:16pt/1.2 'EB Garamond',serif;padding:6px 10px}
 #source-input::placeholder{color:#888}
 #source-input:focus{outline:none;border-color:#fff}
 #paste-btn{flex:0 0 auto;padding:4px 12px}
-#file-info{text-align:center;font-size:14pt;color:white;margin:0 0 8pt}
+#file-info{text-align:center;font-size:16pt;color:white;margin:0 0 8pt}
 #status{text-align:center;font-size:16pt;color:white;margin:0 0 8pt}
 #preview-area{margin:0 0 8pt;text-align:center}
 #preview-area img,#preview-area canvas{max-width:100%;max-height:280px;border:1px solid #555;border-radius:4px}
-#output{width:100%;height:280px;background:transparent;border:1px solid #fff;color:#fff;font:14pt/1.3 'EB Garamond',serif;padding:10px;resize:vertical;margin:0 0 8pt;display:block}
+#output{width:100%;height:280px;background:transparent;border:1px solid #fff;color:#fff;font:16pt/1.3 'EB Garamond',serif;padding:10px;resize:vertical;margin:0 0 8pt;display:block}
 #output::placeholder{color:#666}
 .btn-row{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8pt}
 .btn-row button{flex:1;min-width:120px}
-#progress-bar{width:100%;height:6px;background:#444;border-radius:3px;overflow:hidden;margin:0 0 8pt}
-#progress-fill{height:100%;background:#fff;width:0%;transition:width 0.2s}
 #file-input{display:none}
 body.drag-over{outline:2px dashed #fff;outline-offset:-8px}
 @media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}.input-row{flex-wrap:wrap}#paste-btn{width:100%}}
@@ -52,7 +50,7 @@ body.drag-over{outline:2px dashed #fff;outline-offset:-8px}
 <button id="upload-btn" onclick="document.getElementById('file-input').click()">Upload Image or PDF</button>
 <input type="file" id="file-input" accept="image/*,.pdf">
 <div class="input-row">
-  <input type="text" id="source-input" placeholder="Paste image (Cmd+V) or image/PDF URL..." autocomplete="off" spellcheck="false">
+  <input type="text" id="source-input" placeholder="Paste image or image URL..." autocomplete="off" spellcheck="false">
   <button type="button" id="paste-btn" onclick="pasteFromClipboard()">Paste</button>
 </div>
 <div id="file-info">No file selected</div>
@@ -60,14 +58,13 @@ body.drag-over{outline:2px dashed #fff;outline-offset:-8px}
 <div id="preview-area"></div>
 
 <button id="run-btn" disabled onclick="runOCR()">Run OCR</button>
-<div id="progress-bar"><div id="progress-fill"></div></div>
-<div id="status">Status: Ready — upload, paste, or enter an image/PDF link</div>
+<div id="status">Status: Ready</div>
 
 <textarea id="output" placeholder="Recognized text will appear here..." readonly style="resize: vertical; max-width: 100%;"></textarea>
 
 <div class="btn-row">
   <button id="copy-btn" disabled onclick="copyText()">Copy</button>
-  <button id="dl-btn" disabled onclick="downloadTxt()">Download .txt</button>
+  <button id="dl-btn" disabled onclick="downloadTxt()">Download</button>
   <button id="clear-btn" disabled onclick="clearAll()">Clear</button>
 </div>
 
@@ -600,7 +597,6 @@ async function runOCR() {
   document.getElementById('run-btn').disabled = true;
   document.getElementById('output').value = '';
   lastOutput = '';
-  document.getElementById('progress-fill').style.width = '0%';
 
   var canvases;
   try {
@@ -622,7 +618,6 @@ async function runOCR() {
   function updateOcrProgress() {
     var curPageFrac = (passProgress[0] + passProgress[1]) / 2;
     var overall = Math.max(0, Math.min(1, (completedPages + curPageFrac) / totalPages));
-    document.getElementById('progress-fill').style.width = Math.round(overall * 100) + '%';
     if (window.EM && EM.formatProgress) {
       document.getElementById('status').textContent = EM.formatProgress('Status: Scanning', overall, ocrStartMs, ocrFallbackSec, ocrProgState);
     } else {
@@ -688,7 +683,6 @@ async function runOCR() {
       return canvases.length > 1 ? '\n=== Page ' + (i + 1) + ' ===\n\n' + postProcess(r.text) : postProcess(r.text);
     }).join('\n').trim();
     document.getElementById('output').value = lastOutput;
-    document.getElementById('progress-fill').style.width = '100%';
 
     var meanConfTotal = 0;
     for (var i = 0; i < allResults.length; i++) meanConfTotal += allResults[i].conf;
@@ -729,12 +723,11 @@ function clearAll() {
   document.getElementById('preview-area').innerHTML = '';
   document.getElementById('file-info').textContent = 'No file selected';
   document.getElementById('upload-btn').textContent = 'Upload Image or PDF';
-  document.getElementById('progress-fill').style.width = '0%';
   document.getElementById('run-btn').disabled = true;
   document.getElementById('copy-btn').disabled = true;
   document.getElementById('dl-btn').disabled = true;
   document.getElementById('clear-btn').disabled = true;
-  document.getElementById('status').textContent = 'Status: Ready — upload, paste, or enter an image/PDF link';
+  document.getElementById('status').textContent = 'Status: Ready';
 }
 </script>
 <div class="site-foot"><div class="linkbar"><span class="lr"><a href="/">Home</a> | <a href="/tech/">Tech</a> || <a href="/audiobooker/">Audiobooker</a> | <a href="/converter/">Converter</a> | <a href="/dictator/">Dictator</a> | <a href="/musicker/">Musicker</a> | </span><span class="lr"><a href="/narrator/">Narrator</a> | <a href="/reader/">Reader</a> | <a href="/scanner/">Scanner</a> | <a href="/translator/">Translator</a> | <a href="/typesetter/">Typesetter</a></span></div><br><img class="site-logo" src="/images/Logophile.webp" alt="EM" style="width:100px;height:100px;display:block;margin:8pt auto 8pt;border-radius:50%"></div>
