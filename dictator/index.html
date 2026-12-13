@@ -25,11 +25,16 @@ button:hover{background:#ccc}
 button:disabled{background:#555;color:#888;cursor:default}
 
 .btn-row{display:flex;justify-content:center;gap:12px;margin:0 0 8pt;flex-wrap:wrap}
-.btn-row button{min-width:140px;max-width:200px}
+.btn-row button{min-width:140px;max-width:220px}
+.input-row{display:flex;gap:8px;align-items:stretch;margin:0 0 8pt}
+#url-input{flex:1;min-width:0;background:transparent;border:1px solid #fff;color:#fff;font:16pt/1.2 'EB Garamond',serif;padding:6px 10px}
+#url-input::placeholder{color:#888}
+#url-input:focus{outline:none;border-color:#fff}
+#paste-url-btn{flex:0 0 auto;padding:4px 12px}
 .action-btn{display:block;margin:0 auto 8pt;min-width:180px;max-width:250px}
-#file-info{text-align:center;font-size:14pt;color:#fff;margin:0 0 8pt}
+#file-info{text-align:center;font-size:16pt;color:#fff;margin:0 0 8pt}
 #status{text-align:center;font-size:16pt;color:#fff;margin:0 0 8pt}
-#rec-indicator{text-align:center;font-size:14pt;color:#ff4444;margin:0 0 8pt;display:none}
+#rec-indicator{text-align:center;font-size:16pt;color:#ff4444;margin:0 0 8pt;display:none}
 
 #output{
   width:100%;height:150px;background:transparent;
@@ -39,7 +44,7 @@ button:disabled{background:#555;color:#888;cursor:default}
 #output::placeholder{color:#666;font-family:'EB Garamond',serif}
 #output:focus{outline:none;border-color:#fff}
 
-.dl-row{display:flex;justify-content:center;gap:8px;margin:0 0 8pt}
+.dl-row{display:flex;justify-content:center;gap:8px;margin:0 0 8pt;flex-wrap:wrap}
 .dl-row button{display:none}
 
 #waveform-area{width:100%;height:80px;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;margin:0 0 8pt}
@@ -47,7 +52,8 @@ button:disabled{background:#555;color:#888;cursor:default}
 #music-note{font-size:40pt;color:#666;position:absolute;user-select:none}
 
 .hidden-input{display:none}
-@media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}}
+#capture-btn{display:none}
+@media(max-width:600px){.sub-break{display:block;font-size:0;line-height:0}.input-row{flex-wrap:wrap}#paste-url-btn{width:100%}}
 </style>
 
 <link rel="stylesheet" href="/resources/css/site.css?v=7"><script src="/resources/js/site.js?v=9"></script>
@@ -59,11 +65,17 @@ button:disabled{background:#555;color:#888;cursor:default}
 <div class="btn-row">
   <button id="upload-btn" onclick="document.getElementById('file-input').click()">Upload Audio</button>
   <button id="record-btn" onclick="toggleRecord()">Record</button>
+  <button id="capture-btn" onclick="toggleSystemCapture()">Capture Audio</button>
 </div>
-<input type="file" id="file-input" class="hidden-input" accept="audio/*,.mp3,.m4a,.m4b,.wav,.ogg,.webm,.mp4,.flac,.aac">
+<input type="file" id="file-input" class="hidden-input" accept="audio/*,video/*,.mp3,.m4a,.m4b,.wav,.ogg,.webm,.mp4,.flac,.aac,.opus">
+
+<div class="input-row">
+  <input type="text" id="url-input" placeholder="Paste audio or video link..." autocomplete="off" spellcheck="false">
+  <button type="button" id="paste-url-btn" onclick="pasteOrFetchUrl()">Paste</button>
+</div>
 
 <div id="file-info">No file selected</div>
-<div id="rec-indicator">Recording...</div>
+<div id="rec-indicator">Recording... 0:00</div>
 
 <button id="transcribe-btn" class="action-btn" onclick="transcribe()" disabled>Transcribe</button>
 
@@ -74,6 +86,7 @@ button:disabled{background:#555;color:#888;cursor:default}
 <div id="waveform-area"><canvas id="waveform-canvas"></canvas><span id="music-note">&#9835;</span></div>
 
 <div class="dl-row">
+  <button id="copy-text" onclick="copyText()">Copy</button>
   <button id="dl-text" onclick="downloadText()">Download Text</button>
   <button id="replay-btn" onclick="replayAudio()">Replay Audio</button>
   <button id="dl-audio" onclick="downloadAudio()">Download Audio</button>
@@ -85,20 +98,23 @@ let audioFileName = '';
 let audioUrl = '';
 let replayEl = null;
 let mediaRecorder = null;
+let activeStream = null;
 let recordChunks = [];
 let isRecording = false;
-let liveRecognition = null;
-let liveFinalText = '';
+let recordMode = '';
+let recTimer = null;
+let recStartMs = 0;
+let wakeLock = null;
 
 const MSC_API = 'https://erikmoyer-msc-tool.hf.space';
 
-/* ───────── RESILIENT BACKEND FETCH ─────────
- * Free Hugging Face Spaces sleep after idle and answer 503 (or refuse the
- * connection) for up to about a minute while they wake and reschedule onto a
- * CPU node. wakeFetch keeps retrying, surfacing a "waking" status, until the
- * Space answers or WAKE_TIMEOUT_MS elapses. Non-retryable statuses
- * (400/404/429/etc) are returned immediately so real errors surface fast.
- */
+// Show internal Tab/System Audio Capture button on browsers that support getDisplayMedia (macOS/Windows/ChromeOS)
+if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+  const capBtn = document.getElementById('capture-btn');
+  if (capBtn) capBtn.style.display = 'inline-block';
+}
+
+/* ───────── RESILIENT BACKEND FETCH ───────── */
 const WAKE_TIMEOUT_MS = 90000;
 function wakeSleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 function wakeBackoff(n){ return Math.min(6000, 2000 + n * 1000); }
@@ -123,16 +139,116 @@ async function wakeFetch(url, opts, onWaking){
     }
   }
 }
-// Fire-and-forget: nudge the backend awake the moment the tool loads so it is
-// usually running by the time the visitor acts. no-cors keeps the console quiet.
 function warmBackend(base){ try { fetch(base + '/', {method:'GET', mode:'no-cors', cache:'no-store'}).catch(function(){}); } catch(e){} }
 warmBackend(MSC_API);
 
-// Returns true on success, false if Whisper failed (so caller can decide to fall back).
+async function acquireWakeLock(){
+  try {
+    if ('wakeLock' in navigator && navigator.wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+    }
+  } catch(e){}
+}
+function releaseWakeLock(){
+  try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch(e){}
+}
+
+function fmtElapsed(sec){
+  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+  return m + ':' + String(s).padStart(2, '0');
+}
+function startRecTimer(label){
+  recStartMs = Date.now();
+  const ind = document.getElementById('rec-indicator');
+  ind.textContent = label + ' 0:00';
+  ind.style.display = 'block';
+  clearInterval(recTimer);
+  recTimer = setInterval(function(){
+    const sec = Math.floor((Date.now() - recStartMs) / 1000);
+    ind.textContent = label + ' ' + fmtElapsed(sec);
+  }, 500);
+}
+function stopRecTimer(){
+  clearInterval(recTimer);
+  recTimer = null;
+  document.getElementById('rec-indicator').style.display = 'none';
+}
+
+/* ───────── AUDIO GAIN NORMALIZATION FOR QUIET ANDROID CAPTURES ─────────
+ * Chrome on Android with echoCancellation=false sometimes records at low input gain
+ * (especially speaker playback). If the peak is quiet (< 0.28) and duration <= 10 min,
+ * normalize to 16 kHz mono 16-bit WAV (Whisper's native format) so speech is crystal clear.
+ */
+function encodeMonoWav16k(audioBuf, gain){
+  const targetRate = 16000;
+  const src = audioBuf.getChannelData(0);
+  const srcRate = audioBuf.sampleRate;
+  const outLen = Math.max(1, Math.round(src.length * targetRate / srcRate));
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buf);
+  function wr(off, str){ for(let i=0;i<str.length;i++) view.setUint8(off+i, str.charCodeAt(i)); }
+  wr(0, 'RIFF');
+  view.setUint32(4, 36 + outLen * 2, true);
+  wr(8, 'WAVE');
+  wr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  wr(36, 'data');
+  view.setUint32(40, outLen * 2, true);
+  const ratio = srcRate / targetRate;
+  let offset = 44;
+  for(let i=0; i<outLen; i++){
+    const idx = i * ratio;
+    const i0 = Math.floor(idx);
+    const i1 = Math.min(src.length - 1, i0 + 1);
+    const frac = idx - i0;
+    let s = (src[i0] * (1 - frac) + src[i1] * frac) * gain;
+    if(s > 1) s = 1;
+    else if(s < -1) s = -1;
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    offset += 2;
+  }
+  return new Blob([buf], {type: 'audio/wav'});
+}
+
+async function normalizeIfQuiet(blob, fileName){
+  let actx = null;
+  try {
+    const ab = await blob.arrayBuffer();
+    actx = new (window.AudioContext || window.webkitAudioContext)();
+    const decoded = await new Promise((resolve, reject) => {
+      actx.decodeAudioData(ab.slice(0), resolve, reject);
+    });
+    const data = decoded.getChannelData(0);
+    let peak = 0;
+    for(let i=0; i<data.length; i++){
+      const v = Math.abs(data[i]);
+      if(v > peak) peak = v;
+    }
+    if(peak > 0.0015 && peak < 0.28 && decoded.duration <= 600){
+      const gain = Math.min(18, 0.88 / peak);
+      const wavBlob = encodeMonoWav16k(decoded, gain);
+      const base = (fileName || 'recording').replace(/\.[^.]+$/, '');
+      return { blob: wavBlob, fileName: base + '.wav', peak: peak, boosted: true };
+    }
+    return { blob: blob, fileName: fileName, peak: peak, boosted: false };
+  } catch(e){
+    return { blob: blob, fileName: fileName, peak: -1, boosted: false };
+  } finally {
+    if(actx) try { actx.close(); } catch(_){}
+  }
+}
+
+/* ───────── WHISPER TRANSCRIPTION ───────── */
 async function transcribeViaWhisper(blob){
   try {
     const fd = new FormData();
-    fd.append('file', blob, audioFileName || 'audio.webm');
+    fd.append('file', blob, audioFileName || 'recording.webm');
     const resp = await wakeFetch(MSC_API + '/api/transcribe', { method:'POST', body: fd }, function(){
       document.getElementById('status').textContent = 'Status: Waking the server, this can take up to a minute';
     });
@@ -147,7 +263,10 @@ async function transcribeViaWhisper(blob){
     document.getElementById('output').value = text;
     const wc = text.split(/\s+/).filter(Boolean).length;
     document.getElementById('status').textContent = wc > 0 ? `Status: Done, ${wc} words` : 'Status: Done (no speech detected)';
-    if(wc > 0) document.getElementById('dl-text').style.display = 'inline-block';
+    if(wc > 0){
+      document.getElementById('copy-text').style.display = 'inline-block';
+      document.getElementById('dl-text').style.display = 'inline-block';
+    }
     return true;
   } catch(e){
     document.getElementById('status').textContent = 'Status: Backend unreachable - ' + (e && e.message || e);
@@ -155,9 +274,6 @@ async function transcribeViaWhisper(blob){
   }
 }
 
-// Last-resort fallback for file Transcribe when Whisper is unavailable. Plays the audio
-// out the speakers and captures it via the browser's WSR. Lossy and slow but better than
-// nothing. Only kicks in when Whisper has already failed AND the browser supports WSR.
 function transcribeViaWSRPlayback(){
   return new Promise(function(resolve){
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -192,7 +308,10 @@ function transcribeViaWSRPlayback(){
         document.getElementById('output').value = text;
         const wc = text.split(/\s+/).filter(Boolean).length;
         document.getElementById('status').textContent = wc > 0 ? `Status: Done via playback fallback, ${wc} words` : 'Status: Playback fallback produced no text';
-        if(wc > 0) document.getElementById('dl-text').style.display = 'inline-block';
+        if(wc > 0){
+          document.getElementById('copy-text').style.display = 'inline-block';
+          document.getElementById('dl-text').style.display = 'inline-block';
+        }
         resolve(true);
       }
     };
@@ -204,143 +323,387 @@ function transcribeViaWSRPlayback(){
 }
 
 function fmtSize(bytes){
-  const mb=bytes/1048576;
-  if(mb<0.05) return '0.1MB';
-  if(mb<0.5) return mb.toFixed(1)+'MB';
-  return Math.round(mb)+'MB';
+  const mb = bytes / 1048576;
+  if(mb < 0.05) return '0.1MB';
+  if(mb < 0.5) return mb.toFixed(1) + 'MB';
+  return Math.round(mb) + 'MB';
 }
 function sanitizeName(name, maxLen){
   name = name.replace(/\.[^.]+$/,'').toLowerCase();
   return name.replace(/[^a-z0-9]/g,'_').replace(/_+/g,'_').replace(/^_|_$/g,'').substring(0, maxLen||20);
 }
-document.getElementById('file-input').onchange = function(){
-  const file = this.files[0];
-  if(!file) return;
-  audioBlob = file;
-  audioFileName = file.name;
+function pickRecorderMime(){
+  const list = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  for(let i=0; i<list.length; i++){
+    try { if(typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(list[i])) return list[i]; } catch(e){}
+  }
+  return '';
+}
+function extForMime(mime){
+  const m = (mime || '').toLowerCase();
+  if(m.indexOf('mp4') >= 0 || m.indexOf('aac') >= 0) return 'm4a';
+  if(m.indexOf('ogg') >= 0) return 'ogg';
+  if(m.indexOf('wav') >= 0) return 'wav';
+  if(m.indexOf('mpeg') >= 0 || m.indexOf('mp3') >= 0) return 'mp3';
+  return 'webm';
+}
+
+function loadAudioBlob(blob, fileName, autoTranscribe){
+  audioBlob = blob;
+  audioFileName = fileName || ('audio.' + extForMime(blob.type));
   if(audioUrl) URL.revokeObjectURL(audioUrl);
-  audioUrl = URL.createObjectURL(file);
-  document.getElementById('file-info').textContent = file.name+', '+fmtSize(file.size);
+  audioUrl = URL.createObjectURL(blob);
+  document.getElementById('file-info').textContent = audioFileName + ', ' + fmtSize(blob.size);
   document.getElementById('upload-btn').textContent = 'Replace Audio';
   document.getElementById('transcribe-btn').disabled = false;
   document.getElementById('replay-btn').style.display = 'inline-block';
+  document.getElementById('dl-audio').style.display = 'inline-block';
+  document.getElementById('copy-text').style.display = 'none';
+  document.getElementById('dl-text').style.display = 'none';
+  document.getElementById('output').value = '';
+  drawWaveform(blob);
+  if(autoTranscribe) transcribe();
+}
+
+document.getElementById('file-input').onchange = function(){
+  const file = this.files[0];
+  if(!file) return;
+  loadAudioBlob(file, file.name, false);
+  document.getElementById('status').textContent = 'Status: Ready';
+};
+
+/* ───────── SHARED STREAM RECORDER (MIC OR SYSTEM/TAB AUDIO) ─────────
+ * Never launches webkitSpeechRecognition or AudioContext during recording:
+ * - Prevents Android Chrome/PWA from grabbing exclusive voice-recognition audio focus.
+ * - Keeps Chromium out of VOICE_COMMUNICATION / hardware AEC mode so speaker audio records cleanly.
+ * - Automatically normalizes quiet captures and transcribes via Whisper on Stop.
+ */
+function stopActiveRecording(){
+  isRecording = false;
+  stopRecTimer();
+  releaseWakeLock();
+  document.getElementById('record-btn').textContent = 'Record';
+  document.getElementById('record-btn').disabled = false;
+  const capBtn = document.getElementById('capture-btn');
+  if(capBtn){ capBtn.textContent = 'Capture Audio'; capBtn.disabled = false; }
+  if(mediaRecorder && mediaRecorder.state !== 'inactive'){
+    try { mediaRecorder.requestData(); } catch(e){}
+    try { mediaRecorder.stop(); } catch(e){}
+  } else if(activeStream){
+    activeStream.getTracks().forEach(t => t.stop());
+    activeStream = null;
+  }
+}
+
+function beginRecordingStream(stream, mode, extraCleanupTracks){
+  activeStream = stream;
+  isRecording = true;
+  recordMode = mode;
+  recordChunks = [];
+
+  document.getElementById('output').value = '';
+  document.getElementById('copy-text').style.display = 'none';
   document.getElementById('dl-text').style.display = 'none';
   document.getElementById('dl-audio').style.display = 'none';
-  document.getElementById('output').value = '';
-  drawWaveform(file);
-};
-async function toggleRecord(){
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  document.getElementById('replay-btn').style.display = 'none';
+  document.getElementById('transcribe-btn').disabled = true;
+  document.getElementById('waveform-area').style.display = 'none';
 
+  if(mode === 'mic'){
+    document.getElementById('record-btn').textContent = 'Stop';
+    const capBtn = document.getElementById('capture-btn');
+    if(capBtn) capBtn.disabled = true;
+    startRecTimer('Recording...');
+    document.getElementById('status').textContent = 'Status: Recording raw audio (will transcribe on Stop)';
+  } else {
+    const capBtn = document.getElementById('capture-btn');
+    if(capBtn) capBtn.textContent = 'Stop Capture';
+    document.getElementById('record-btn').disabled = true;
+    startRecTimer('Capturing audio...');
+    document.getElementById('status').textContent = 'Status: Capturing tab or system audio (will transcribe on Stop)';
+  }
+
+  acquireWakeLock();
+
+  const mimeType = pickRecorderMime();
+  mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType: mimeType, audioBitsPerSecond: 128000 } : {});
+  mediaRecorder.ondataavailable = (e) => { if(e.data && e.data.size > 0) recordChunks.push(e.data); };
+
+  // If user ends system/tab share from the browser chrome bar, stop cleanly and transcribe
+  stream.getAudioTracks().forEach(t => {
+    t.addEventListener('ended', function(){ if(isRecording) stopActiveRecording(); });
+  });
+
+  mediaRecorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    if(extraCleanupTracks) extraCleanupTracks.forEach(t => { try { t.stop(); } catch(_){} });
+    activeStream = null;
+    stopRecTimer();
+    releaseWakeLock();
+
+    const recType = (mediaRecorder && mediaRecorder.mimeType) || mimeType || 'audio/webm';
+    const rawBlob = new Blob(recordChunks, { type: recType });
+    const rawName = 'recording.' + extForMime(recType);
+
+    if(!rawBlob || rawBlob.size < 100){
+      document.getElementById('status').textContent = 'Status: No audio was captured';
+      return;
+    }
+
+    document.getElementById('status').textContent = 'Status: Preparing audio...';
+    const norm = await normalizeIfQuiet(rawBlob, rawName);
+    audioBlob = norm.blob;
+    audioFileName = norm.fileName;
+    if(audioUrl) URL.revokeObjectURL(audioUrl);
+    audioUrl = URL.createObjectURL(audioBlob);
+
+    document.getElementById('file-info').textContent = 'Recording, ' + fmtSize(audioBlob.size);
+    document.getElementById('transcribe-btn').disabled = false;
+    document.getElementById('replay-btn').style.display = 'inline-block';
+    document.getElementById('dl-audio').style.display = 'inline-block';
+    drawWaveform(audioBlob);
+
+    if(norm.peak >= 0 && norm.peak < 0.0015){
+      document.getElementById('status').textContent = 'Status: Recorded silence. Try raising speaker volume or pasting the link above.';
+      return;
+    }
+
+    document.getElementById('status').textContent = 'Status: Transcribing via Whisper...';
+    document.getElementById('transcribe-btn').disabled = true;
+    await transcribeViaWhisper(audioBlob);
+    document.getElementById('transcribe-btn').disabled = false;
+  };
+
+  mediaRecorder.start(1000);
+}
+
+async function getRawMicStream(){
+  const attempts = [
+    { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } },
+    { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } },
+    { audio: { echoCancellation: false } },
+    { audio: true }
+  ];
+  let lastErr = null;
+  for(let i=0; i<attempts.length; i++){
+    try { return await navigator.mediaDevices.getUserMedia(attempts[i]); }
+    catch(e){ lastErr = e; if(e && (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')) throw e; }
+  }
+  throw lastErr || new Error('Microphone unavailable');
+}
+
+async function toggleRecord(){
   if(isRecording){
-    isRecording = false;
-    if(mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
-    if(liveRecognition) try { liveRecognition.stop(); } catch(e){}
-    document.getElementById('record-btn').textContent = 'Record';
-    document.getElementById('rec-indicator').style.display = 'none';
+    stopActiveRecording();
     return;
   }
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
-    isRecording = true;
-    liveFinalText = '';
-    document.getElementById('output').value = '';
-    document.getElementById('record-btn').textContent = 'Stop';
-    document.getElementById('rec-indicator').style.display = 'block';
-    document.getElementById('status').textContent = SR ? 'Status: Recording and transcribing live' : 'Status: Recording (will transcribe via Whisper on stop)';
-    document.getElementById('dl-text').style.display = 'none';
-    document.getElementById('dl-audio').style.display = 'none';
-    document.getElementById('replay-btn').style.display = 'none';
-    document.getElementById('waveform-area').style.display = 'none';
-    let recognitionActive = false;
-    if(SR){
-      liveRecognition = new SR();
-      liveRecognition.lang = 'en-US';
-      liveRecognition.continuous = true;
-      liveRecognition.interimResults = true;
-
-      liveRecognition.onresult = (e) => {
-        let interim = '';
-        for(let i=e.resultIndex; i<e.results.length; i++){
-          if(e.results[i].isFinal) liveFinalText += e.results[i][0].transcript + ' ';
-          else interim += e.results[i][0].transcript;
-        }
-        document.getElementById('output').value = liveFinalText + interim;
-        document.getElementById('output').scrollTop = document.getElementById('output').scrollHeight;
-      };
-      liveRecognition.onend = () => {
-        if(isRecording){
-          try { liveRecognition.start(); } catch(e){
-            setTimeout(() => {
-              if(isRecording) try { liveRecognition.start(); } catch(e2){}
-            }, 500);
-          }
-        }
-      };
-      liveRecognition.onerror = (e) => {
-        if(e.error==='no-speech' && isRecording) return;
-        if(e.error==='aborted' && isRecording){
-          setTimeout(() => {
-            if(isRecording) try { liveRecognition.start(); } catch(e2){}
-          }, 500);
-          return;
-        }
-        if(e.error==='not-allowed'){
-          document.getElementById('status').textContent = 'Status: Speech recognition denied';
-        }
-      };
-      try {
-        liveRecognition.start();
-        recognitionActive = true;
-      } catch(e){
-      }
-    }
-    recordChunks = [];
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' :
-                     MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
-    mediaRecorder = new MediaRecorder(stream, mimeType ? {mimeType} : {});
-    mediaRecorder.ondataavailable = (e) => { if(e.data.size>0) recordChunks.push(e.data); };
-    mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach(t=>t.stop());
-      const recType = mimeType || 'audio/webm';
-      audioBlob = new Blob(recordChunks, {type:recType});
-      audioFileName = 'recording.mp3';
-      if(audioUrl) URL.revokeObjectURL(audioUrl);
-      audioUrl = URL.createObjectURL(audioBlob);
-
-      document.getElementById('file-info').textContent = 'Recording, '+fmtSize(audioBlob.size);
-      document.getElementById('replay-btn').style.display = 'inline-block';
-      document.getElementById('dl-audio').style.display = 'inline-block';
-      drawWaveform(audioBlob);
-      if(recognitionActive){
-        // Live WSR was running, its results are already in the output. Just finalize.
-        setTimeout(() => {
-          const text = document.getElementById('output').value.trim() || liveFinalText.trim();
-          if(text) document.getElementById('output').value = text;
-          const wc = text.split(/\s+/).filter(Boolean).length;
-          document.getElementById('status').textContent = wc > 0 ? `Status: Done, ${wc} words` : 'Status: Done';
-          document.getElementById('dl-text').style.display = 'inline-block';
-        }, 3000); // 3s delay for mobile to finish processing
-      } else {
-        // WSR unavailable (Firefox/Safari/etc). Send the recording to Whisper.
-        document.getElementById('status').textContent = 'Status: Transcribing via Whisper...';
-        await transcribeViaWhisper(audioBlob);
-      }
-    };
-    mediaRecorder.start(1000); // Collect data every 1s (helps mobile)
+    const stream = await getRawMicStream();
+    beginRecordingStream(stream, 'mic', null);
   } catch(e){
     document.getElementById('status').textContent = 'Status: Microphone access denied';
     isRecording = false;
   }
 }
+
+async function toggleSystemCapture(){
+  if(isRecording){
+    stopActiveRecording();
+    return;
+  }
+  if(!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function'){
+    document.getElementById('status').textContent = 'Status: Tab or system audio capture is not supported in this browser';
+    return;
+  }
+  try {
+    const displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: 'include',
+      windowAudio: 'system'
+    });
+    const audioTracks = displayStream.getAudioTracks();
+    const videoTracks = displayStream.getVideoTracks();
+    if(!audioTracks.length){
+      videoTracks.forEach(t => t.stop());
+      document.getElementById('status').textContent = 'Status: No audio track shared. Check Share audio in the picker and try again.';
+      return;
+    }
+    const audioOnlyStream = new MediaStream(audioTracks);
+    // Stop screen video track when audio capture ends (keep alive only if browser ties audio lifecycle to it)
+    beginRecordingStream(audioOnlyStream, 'system', videoTracks);
+  } catch(e){
+    if(e && e.name === 'NotAllowedError'){
+      document.getElementById('status').textContent = 'Status: Audio capture cancelled';
+    } else {
+      document.getElementById('status').textContent = 'Status: Could not capture audio - ' + (e && e.message || e);
+    }
+    isRecording = false;
+  }
+}
+
+/* ───────── URL / LINK EXTRACTION (ZERO PLAYBACK INTERRUPTION ON ANDROID) ───────── */
+function extractUrl(str){
+  const t = (str || '').trim();
+  if(!t) return '';
+  const m = t.match(/https?:\/\/[^\s"'<>]+/i);
+  if(m) return m[0];
+  if(/^[a-z0-9.-]+\.[a-z]{2,}\/[^\s"'<>]+/i.test(t)) return 'https://' + t;
+  return '';
+}
+function isYouTubeUrl(u){
+  try {
+    const h = new URL(u).hostname.toLowerCase();
+    return h === 'youtu.be' || h.endsWith('youtube.com') || h.endsWith('youtube-nocookie.com');
+  } catch(e){ return false; }
+}
+
+async function fetchAndTranscribeUrl(rawUrl){
+  const url = extractUrl(rawUrl);
+  if(!url){
+    document.getElementById('status').textContent = 'Status: Enter a valid audio or video link';
+    return;
+  }
+  document.getElementById('url-input').value = url;
+  const btn = document.getElementById('paste-url-btn');
+  btn.disabled = true;
+  document.getElementById('transcribe-btn').disabled = true;
+  document.getElementById('status').textContent = 'Status: Fetching audio from link...';
+
+  let blob = null;
+  let fname = 'fetched.mp3';
+
+  // 1. Try direct fetch if URL looks like a direct audio file
+  if(/\.(mp3|m4a|m4b|wav|ogg|webm|aac|flac|opus)(\?|$)/i.test(url)){
+    try {
+      const dr = await fetch(url, { mode: 'cors' });
+      if(dr.ok){
+        const ct = (dr.headers.get('content-type') || '').toLowerCase();
+        if(ct.indexOf('text/html') < 0){
+          const b = await dr.blob();
+          if(b.size > 0){
+            blob = b;
+            fname = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'fetched.mp3');
+          }
+        }
+      }
+    } catch(e){}
+  }
+
+  // 2. Otherwise use MSC_API /api/extract (yt-dlp backend)
+  if(!blob){
+    try {
+      const resp = await wakeFetch(MSC_API + '/api/extract', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ url: url })
+      }, function(){
+        document.getElementById('status').textContent = 'Status: Waking the server, this can take up to a minute';
+      });
+      if(!resp.ok){
+        let msg;
+        if(resp.status === 404) msg = 'Status: Backend extract endpoint not available';
+        else if(resp.status === 429 && isYouTubeUrl(url)) msg = 'Status: Monthly YouTube quota used up. Upload the audio file instead.';
+        else if(resp.status === 400 && isYouTubeUrl(url)) msg = 'Status: Could not extract this YouTube video.';
+        else if(resp.status === 400) msg = 'Status: Could not extract audio from this link';
+        else msg = 'Status: Fetch failed (HTTP ' + resp.status + ')';
+        document.getElementById('status').textContent = msg;
+        btn.disabled = false;
+        return;
+      }
+      const b2 = await resp.blob();
+      if(!b2 || b2.size === 0){
+        document.getElementById('status').textContent = 'Status: Empty audio response from server';
+        btn.disabled = false;
+        return;
+      }
+      blob = b2;
+      fname = 'fetched.' + extForMime(b2.type || 'audio/mpeg');
+    } catch(e){
+      document.getElementById('status').textContent = 'Status: Backend unreachable - ' + (e && e.message || e);
+      btn.disabled = false;
+      return;
+    }
+  }
+
+  btn.disabled = false;
+  loadAudioBlob(blob, fname, true);
+}
+
+async function pasteOrFetchUrl(){
+  const inp = document.getElementById('url-input');
+  const existing = extractUrl(inp.value);
+  if(existing){
+    await fetchAndTranscribeUrl(existing);
+    return;
+  }
+  if(!navigator.clipboard || !navigator.clipboard.readText){
+    inp.focus();
+    document.getElementById('status').textContent = 'Status: Paste a link into the box and press Enter';
+    return;
+  }
+  try {
+    const txt = await navigator.clipboard.readText();
+    const u = extractUrl(txt);
+    if(u){
+      inp.value = u;
+      await fetchAndTranscribeUrl(u);
+    } else {
+      document.getElementById('status').textContent = 'Status: Clipboard has no link';
+    }
+  } catch(e){
+    inp.focus();
+    document.getElementById('status').textContent = 'Status: Paste a link into the box and press Enter';
+  }
+}
+
+document.getElementById('url-input').addEventListener('keydown', function(e){
+  if(e.key === 'Enter'){
+    e.preventDefault();
+    fetchAndTranscribeUrl(this.value);
+  }
+});
+
+document.getElementById('url-input').addEventListener('paste', function(){
+  setTimeout(() => {
+    const u = extractUrl(this.value);
+    if(u) fetchAndTranscribeUrl(u);
+  }, 50);
+});
+
+/* ───────── ANDROID PWA SHARE TARGET RECEIVER (/dictator/?shared=1) ───────── */
+(async function handleSharedPayload(){
+  if(!location.search.includes('shared=1') || !('caches' in window)) return;
+  try {
+    const cache = await caches.open('em-share-tmp');
+    const metaRes = await cache.match('/__shared_meta__');
+    if(!metaRes) return;
+    const meta = await metaRes.json();
+    const mediaRes = meta.hasFile ? await cache.match('/__shared_media__') : null;
+    await cache.delete('/__shared_meta__');
+    await cache.delete('/__shared_media__');
+    try { history.replaceState(null, '', '/dictator/'); } catch(e){}
+    if(mediaRes){
+      const blob = await mediaRes.blob();
+      loadAudioBlob(blob, meta.fileName || ('shared.' + extForMime(meta.fileType)), true);
+      return;
+    }
+    const sharedUrl = extractUrl(meta.url) || extractUrl(meta.text) || extractUrl(meta.title);
+    if(sharedUrl){
+      await fetchAndTranscribeUrl(sharedUrl);
+    }
+  } catch(e){}
+})();
+
 async function transcribe(){
   if(!audioBlob){
     document.getElementById('status').textContent = 'Status: No audio to transcribe';
     return;
   }
-  document.getElementById('status').textContent = 'Status: Transcribing via Whisper (server-side, no playback)...';
+  document.getElementById('status').textContent = 'Status: Transcribing via Whisper...';
   document.getElementById('transcribe-btn').disabled = true;
   document.getElementById('output').value = '';
+  document.getElementById('copy-text').style.display = 'none';
   document.getElementById('dl-text').style.display = 'none';
   const ok = await transcribeViaWhisper(audioBlob);
   if(!ok){
@@ -351,11 +714,12 @@ async function transcribe(){
   }
   document.getElementById('transcribe-btn').disabled = false;
 }
+
 function replayAudio(){
   if(!audioUrl) return;
   if(replayEl && !replayEl.paused){
-    replayEl.pause(); replayEl.currentTime=0;
-    document.getElementById('replay-btn').textContent='Replay Audio';
+    replayEl.pause(); replayEl.currentTime = 0;
+    document.getElementById('replay-btn').textContent = 'Replay Audio';
     return;
   }
   replayEl = new Audio(audioUrl);
@@ -378,13 +742,22 @@ function replayAudio(){
   document.getElementById('replay-btn').textContent = 'Stop Replay';
   replayEl.onended = () => { document.getElementById('replay-btn').textContent = 'Replay Audio'; };
 }
+
 function getOutputName(){
-  if(audioFileName && audioFileName !== 'recording.mp3' && audioFileName !== 'recording.webm'){
+  if(audioFileName && !/^recording\./i.test(audioFileName)){
     return sanitizeName(audioFileName, 20);
   }
   const text = document.getElementById('output').value.trim();
   if(text) return sanitizeName(text.substring(0, 40), 20);
   return 'recording';
+}
+
+function copyText(){
+  const text = document.getElementById('output').value;
+  if(!text) return;
+  navigator.clipboard.writeText(text).then(function(){
+    document.getElementById('status').textContent = 'Status: Copied to clipboard';
+  }).catch(function(){});
 }
 
 function downloadText(){
@@ -399,26 +772,27 @@ function downloadText(){
 
 function downloadAudio(){
   if(!audioUrl) return;
+  const ext = extForMime(audioBlob && audioBlob.type);
   const a = document.createElement('a');
   a.href = audioUrl;
-  a.download = `stt_ejm_${getOutputName()}.mp3`;
+  a.download = `stt_ejm_${getOutputName()}.${ext}`;
   a.click();
 }
+
 async function drawWaveform(fileOrBlob){
   const area = document.getElementById('waveform-area');
   const canvas = document.getElementById('waveform-canvas');
   const ctx = canvas.getContext('2d');
   area.style.display = 'flex';
-  var mn = document.getElementById('music-note'); if(mn) mn.style.display='none';
-  const W = area.clientWidth; canvas.width = W; canvas.height = 60;
+  var mn = document.getElementById('music-note'); if(mn) mn.style.display = 'none';
+  const W = area.clientWidth || 300; canvas.width = W; canvas.height = 60;
   ctx.clearRect(0, 0, W, 60);
-  // Loading indicator: thin centerline
   ctx.fillStyle = '#888';
   for(let x=0; x<W; x++) ctx.fillRect(x, 29, 1, 2);
   let actx;
   try {
     const buf = await fileOrBlob.arrayBuffer();
-    actx = new (window.AudioContext||window.webkitAudioContext)();
+    actx = new (window.AudioContext || window.webkitAudioContext)();
     const decoded = await new Promise((resolve, reject) => {
       actx.decodeAudioData(buf.slice(0), resolve, reject);
     });
@@ -447,10 +821,13 @@ async function drawWaveform(fileOrBlob){
     if(actx) try { actx.close(); } catch(e){}
   }
 }
-document.addEventListener('keydown',(e)=>{
+
+document.addEventListener('keydown', (e) => {
   if(e.target.tagName==='TEXTAREA'||e.target.tagName==='INPUT'||e.target.tagName==='SELECT') return;
   if(e.ctrlKey && e.key==='Enter' && audioBlob){ e.preventDefault(); transcribe(); }
 });
+window.hasActiveFile = function(){ return !!(audioBlob || isRecording); };
+window.emPause = function(){ try { if(replayEl && !replayEl.paused) replayEl.pause(); } catch(e){} };
 </script>
 <div class="site-foot"><div class="linkbar"><span class="lr"><a href="/">Home</a> | <a href="/tech/">Tech</a> || <a href="/audiobooker/">Audiobooker</a> | <a href="/converter/">Converter</a> | <a href="/dictator/">Dictator</a> | <a href="/musicker/">Musicker</a> | </span><span class="lr"><a href="/narrator/">Narrator</a> | <a href="/reader/">Reader</a> | <a href="/scanner/">Scanner</a> | <a href="/translator/">Translator</a> | <a href="/typesetter/">Typesetter</a></span></div><br><img class="site-logo" src="/images/Logophile.webp" alt="EM" style="width:100px;height:100px;display:block;margin:8pt auto 8pt;border-radius:50%"></div>
 <script>if('serviceWorker' in navigator){window.addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(e=>{});});}</script>
