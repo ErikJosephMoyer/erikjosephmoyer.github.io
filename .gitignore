@@ -4,3 +4,18 @@
 # Only WebP images permitted in images/
 images/*
 !images/*.webp
+
+# Security: never commit secrets, keys, OAuth tokens, or Apps Script project IDs
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+service-account*.json
+client_secret*.json
+.clasp.json
+.clasprc.json
+*.secret
+node_modules/
+apply_analytics_upgrade.py

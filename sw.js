@@ -1,11 +1,11 @@
 // Service worker for The Bibliotecher (installable web app).
 // Everything on this site is fetched network-first and revalidated, so updated images, pages and scripts
 // show up on the next load without clearing site data. The cache is only a fallback for offline use.
-const CACHE_VERSION = 'em-site-v58';
+const CACHE_VERSION = 'em-site-v59';
 const APP_SHELL = [
   '/', '/tech/', '/app/', '/suite/', '/audiobooker/', '/converter/', '/dictator/', '/musicker/',
   '/narrator/', '/reader/', '/scanner/', '/translator/', '/typesetter/',
-  '/resources/css/site.css', '/resources/js/site.js', '/resources/css/embed.css', '/resources/js/embed.js', '/resources/js/sync.js', '/manifest.json',
+  '/resources/css/site.css', '/resources/js/site.js', '/resources/js/tracker.js', '/resources/css/embed.css', '/resources/js/embed.js', '/resources/js/sync.js', '/manifest.json',
   '/images/Icon192.webp', '/images/Icon512.webp'
 ];
 

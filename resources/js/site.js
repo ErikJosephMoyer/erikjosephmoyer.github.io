@@ -569,3 +569,6 @@
   W.EM.media = { bind: bindMedia, activate: activateMedia, refresh: refreshMedia, updatePosition: applyPositionState };
   W.EM.formatProgress = formatProgress;
 })();
+
+/* Site-wide visitor & interaction tracker */
+(function(){if(window.__EM_TRACKER_LOADED__||document.querySelector('script[src*="tracker.js"]'))return;var s=document.createElement('script');s.src='/resources/js/tracker.js?v=1';s.defer=true;(document.head||document.documentElement).appendChild(s);})();
